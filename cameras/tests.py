@@ -3375,6 +3375,69 @@ class RingAlertTests(TestCase):
         self.assertEqual(self._handle(["doorbell"], admins_only=True),
                          [("cam1", "Doorbell", 45, "doorbell", "doorbell-chime", True)])
 
+    def _ring(self, save, pushed=None):
+        """Handle a fresh ring with ``save`` standing in for the event's DB write."""
+        import asyncio
+        row = {"event_id": "r1", "camera_id": "cam1", "kinds": ["doorbell"],
+               "start": datetime.now(dt_tz.utc) - timedelta(seconds=2), "end": None, "score": 0}
+        pushed = [] if pushed is None else pushed
+
+        async def in_db(fn, *args):
+            return await save() if fn is ev_mod._save else fn(*args)
+        self.worker._in_db = in_db
+
+        async def fake_push(*args):
+            pushed.append(args)
+        with patch.object(ev_mod, "_push_popup", fake_push), \
+                patch("cameras.popups.camera_kinds", return_value=["doorbell"]), \
+                patch("cameras.popups.camera_sound", return_value=None), \
+                patch("cameras.popups.camera_admins_only", return_value=False), \
+                patch("cameras.config.popup_seconds", return_value=45):
+            asyncio.run(asyncio.wait_for(self.worker._handle(row), 2))
+        return pushed
+
+    def test_ring_pops_up_without_waiting_for_the_event_save(self):
+        import asyncio
+        pushed = []
+
+        async def save():
+            # Finishes only once the pop-up is out; a push queued behind the save deadlocks.
+            while not pushed:
+                await asyncio.sleep(0.01)
+            return []
+        self._ring(save, pushed)
+        self.assertEqual(pushed[0][:2], ("cam1", "Doorbell"))
+
+    def test_ring_pops_up_when_the_event_save_fails(self):
+        async def save():
+            raise RuntimeError("db down")
+        with self.assertLogs("cameras.events", "ERROR"):
+            self.assertEqual(len(self._ring(save)), 1)
+
+    def test_quick_updates_to_one_event_pop_up_once(self):
+        import asyncio
+        row = {"event_id": "r9", "camera_id": "cam1", "kinds": ["doorbell"],
+               "start": datetime.now(dt_tz.utc) - timedelta(seconds=1), "end": None, "score": 0}
+        pushed = []
+
+        async def in_db(fn, *args):
+            await asyncio.sleep(0.01)  # both updates are in flight before either reads settings
+            return [] if fn is ev_mod._save else fn(*args)
+        self.worker._in_db = in_db
+
+        async def fake_push(*args):
+            pushed.append(args)
+
+        async def both():
+            await asyncio.gather(self.worker._handle(dict(row)), self.worker._handle(dict(row)))
+        with patch.object(ev_mod, "_push_popup", fake_push), \
+                patch("cameras.popups.camera_kinds", return_value=["doorbell"]), \
+                patch("cameras.popups.camera_sound", return_value=None), \
+                patch("cameras.popups.camera_admins_only", return_value=False), \
+                patch("cameras.config.popup_seconds", return_value=45):
+            asyncio.run(both())
+        self.assertEqual(len(pushed), 1)
+
 
 class EventViewTests(TestCase):
     def setUp(self):
