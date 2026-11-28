@@ -196,6 +196,19 @@ def popup_title(kind, camera_name):
     return f"{label} at {camera_name}" if camera_name else f"{label} detected"
 
 
+def _popup_settings(camera_id, kinds):
+    """``(kind, ttl, sound, admins_only)`` for the first of ``kinds`` the camera pops up for, else None.
+
+    One trip to the database thread, so a ring doesn't queue four.
+    """
+    wanted = set(popups.camera_kinds(camera_id))
+    fire = [k for k in kinds if k in wanted]
+    if not fire:
+        return None
+    return (fire[0], config.popup_seconds(), popups.camera_sound(camera_id, fire[0]),
+            popups.camera_admins_only(camera_id))
+
+
 async def _push_popup(camera_id, camera_name, ttl, kind="doorbell", sound=None, admins_only=False):
     try:
         from bdh_sdk import alerts
@@ -384,37 +397,53 @@ class SiteWorker:
         asyncio.get_running_loop().create_task(self._handle(row))
 
     async def _handle(self, row):
+        # The pop-up goes out first and its push runs alongside the save, so
+        # a ring isn't held up by the event's database write.
+        push = None
+        try:
+            push = await self._popup(row)
+        except Exception:
+            logger.exception("Camera pop-up for event %s failed", row["event_id"])
         try:
             missing = await self._in_db(_save, self.site, self.host, self.names, [row])
-            await self._popup(row)
             if missing and self.client is not None:
                 await self._fetch_thumbs(self.client, missing)
         except Exception:
             logger.exception("Failed to store Protect event %s", row["event_id"])
+        finally:
+            if push is not None:
+                await push
 
     async def _popup(self, row):
-        """Pop up the camera for a fresh detection of a kind it is set to pop up for.
+        """Start popping up the camera for a fresh detection of a kind it is set to pop up for.
 
-        Smart detections often arrive as updates to an event that started as
-        plain motion, so each kind pops up at most once per event.
+        Returns the push's task, or None. Smart detections often arrive as
+        updates to an event that started as plain motion, so each kind pops up
+        at most once per event; the kinds are claimed before any await so two
+        quick updates to one event can't both pop up.
         """
-        if datetime.now(timezone.utc) - row["start"] >= POPUP_FRESH:
-            return
+        lag = (datetime.now(timezone.utc) - row["start"]).total_seconds()
+        if lag >= POPUP_FRESH.total_seconds():
+            return None
         popped = self._popped.get(row["event_id"], set())
         new = [k for k in popups.POPUP_KINDS if k in row["kinds"] and k not in popped]
         if not new:
-            return
-        wanted = set(await self._in_db(popups.camera_kinds, row["camera_id"]))
-        fire = [k for k in new if k in wanted]
-        if not fire:
-            return
-        self._popped[row["event_id"]] = popped | set(fire)
+            return None
+        self._popped[row["event_id"]] = popped | set(new)
         while len(self._popped) > POPPED_MAX:
             del self._popped[next(iter(self._popped))]
-        ttl = await self._in_db(config.popup_seconds)
-        sound = await self._in_db(popups.camera_sound, row["camera_id"], fire[0])
-        admins_only = await self._in_db(popups.camera_admins_only, row["camera_id"])
-        await _push_popup(row["camera_id"], self.names.get(row["camera_id"], ""), ttl, fire[0], sound, admins_only)
+        settings = await self._in_db(_popup_settings, row["camera_id"], new)
+        if settings is None:
+            return None
+        kind, ttl, sound, admins_only = settings
+        name = self.names.get(row["camera_id"], "")
+
+        async def push():
+            await _push_popup(row["camera_id"], name, ttl, kind, sound, admins_only)
+            total = (datetime.now(timezone.utc) - row["start"]).total_seconds()
+            logger.info("%s pop-up for %s pushed %.1fs after the event started (Protect told us after %.1fs)",
+                        kind, name or row["camera_id"], total, lag)
+        return asyncio.get_running_loop().create_task(push())
 
     def submit(self, coro_fn):
         """Run ``coro_fn(client)`` on this worker's loop; returns a concurrent Future."""
