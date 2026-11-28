@@ -996,6 +996,38 @@ class RegisterStreamsTests(TestCase):
         # Should not raise
         _register_streams_with_go2rtc('http://localhost:1984', cameras)
 
+    AEC = ('rtsps://host:7441/abc#media=video', 'http://127.0.0.1:12200/aec.ts?cam=front_door')
+
+    def _sync(self, listing):
+        from .views import _sync_streams
+        get_resp = MagicMock()
+        get_resp.read.return_value = json.dumps(listing).encode()
+        get_resp.__enter__ = lambda s: s
+        get_resp.__exit__ = MagicMock(return_value=False)
+        with patch("cameras.views.urllib.request.urlopen", return_value=get_resp), \
+                patch("cameras.views._put_stream") as put:
+            _sync_streams('http://localhost:1984', {'front_door_aec': self.AEC})
+        return put
+
+    def test_live_stream_listed_without_its_options_is_left_alone(self):
+        """While watched, go2rtc lists ``…#media=video`` as ``…``. Re-PUTting
+        it then orphaned the live stream and cold-started a second Protect and
+        echo-canceller session under the doorbell pop-up."""
+        live = {'front_door_aec': {
+            'producers': [{'url': 'rtsps://host:7441/abc'}, {'url': self.AEC[1]}],
+            'consumers': [{'format_name': 'webrtc'}]}}
+        self._sync(live).assert_not_called()
+        live['front_door_aec']['consumers'] = []  # options dropped, nobody watching
+        self._sync(live).assert_not_called()
+
+    def test_watched_stream_waits_until_idle_to_get_a_new_source(self):
+        rotated = {'front_door_aec': {
+            'producers': [{'url': 'rtsps://host:7441/old#media=video'}, {'url': self.AEC[1]}],
+            'consumers': [{'format_name': 'webrtc'}]}}
+        self._sync(rotated).assert_not_called()
+        rotated['front_door_aec']['consumers'] = []
+        self._sync(rotated).assert_called_once_with('http://localhost:1984', 'front_door_aec', self.AEC)
+
     @patch("cameras.views.urllib.request.urlopen")
     def test_config_file_disabled_is_not_a_failure(self, mock_urlopen):
         """go2rtc's 'config file disabled' 400 means the stream was created."""
