@@ -1,0 +1,29 @@
+<script>
+    // In the BDH Display kiosk, keep the wake-word mic quiet while a camera
+    // plays sound out of the speaker (the doorbell's audio once woke it as
+    // "hey juniper"). The hold lapses on its own unless renewed, so a page
+    // that goes away can't leave the display deaf.
+    (function () {
+        const bridge = window.BDHDisplay;
+        if (!bridge || typeof bridge.listenHold !== 'function') return;
+        const HOLD_S = 12, RENEW_MS = 4000;
+        let held = false;
+        function audible() {
+            const vids = new Set(document.querySelectorAll('video'));
+            document.querySelectorAll('video-stream').forEach(s => { if (s.video) vids.add(s.video); });
+            return [...vids].some(v => !v.muted && v.volume > 0 && !v.paused && !v.ended);
+        }
+        function hold(on) {
+            if (!on && !held) return;
+            held = on;
+            try { bridge.listenHold(on ? 'camera sound' : '', on ? HOLD_S : 0); } catch (e) {}
+        }
+        function check() { hold(audible()); }
+        window.bdhListenHoldCheck = check;
+        ['playing', 'pause', 'ended', 'emptied', 'volumechange'].forEach(t =>
+            document.addEventListener(t, check, true));
+        setInterval(check, RENEW_MS);
+        window.addEventListener('pagehide', () => hold(false));
+        check();
+    })();
+</script>

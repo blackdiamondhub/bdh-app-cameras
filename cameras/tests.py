@@ -2490,6 +2490,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             reload() {},
             talkStart(stream, port) { window.__talkCalls.push(['start', stream, port]); return 's1'; },
             talkStop() { window.__talkCalls.push(['stop']); },
+            listenHold(why, s) { (window.__holds = window.__holds || []).push([why, s]); return s > 0; },
         };
     """
 
@@ -2813,6 +2814,44 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertIsNone(card.get_attribute('data-talk'))
         self.assertEqual(self.driver.execute_script("return window.__talkCalls")[-1][0], 'stop')
         self.assertEqual(hub_heard('hangup')[-1:], ['hangup'])
+
+    def test_camera_sound_holds_the_kiosk_wake_word_mic(self):
+        """While a camera plays sound the kiosk's wake-word mic is held quiet,
+        and released once it's muted: the doorbell's audio in the pop-up once
+        woke the display as "hey juniper"."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._patch_talk_cams()
+        self.driver.get(f'{self.live_server_url}/cameras/popup/door1/')
+        WebDriverWait(self.driver, 10).until(lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card'))
+        self.assertEqual(self.driver.execute_script("return window.__holds || []"), [],
+                         'nothing audible yet, so no hold')
+        # A playing, unmuted video (a click gives the user activation sound needs)
+        self.driver.execute_script("""
+            const b = document.createElement('button');
+            b.id = 'snd'; b.textContent = 'snd';
+            b.style.cssText = 'position:fixed;top:0;left:0;z-index:99999';
+            b.onclick = () => {
+                const c = document.createElement('canvas');
+                c.getContext('2d').fillRect(0, 0, 1, 1);
+                const v = document.createElement('video');
+                v.id = 'v'; v.srcObject = c.captureStream(5); v.muted = false;
+                document.body.appendChild(v); v.play();
+            };
+            document.body.appendChild(b);
+        """)
+        self.driver.find_element(By.ID, 'snd').click()
+        WebDriverWait(self.driver, 5).until(
+            lambda d: d.execute_script("return (window.__holds || []).length > 0"))
+        self.assertEqual(self.driver.execute_script("return __holds.at(-1)"), ['camera sound', 12])
+        self.driver.execute_script("document.getElementById('v').muted = true")
+        WebDriverWait(self.driver, 5).until(
+            lambda d: d.execute_script("return __holds.at(-1)[1] === 0"))
+        n = self.driver.execute_script("return __holds.length")
+        self.driver.execute_script("bdhListenHoldCheck(); bdhListenHoldCheck()")
+        self.assertEqual(self.driver.execute_script("return __holds.length"), n,
+                         'a released hold is not re-released on every check')
 
     def test_popup_without_kiosk_has_sound_but_no_talk(self):
         from selenium.webdriver.common.by import By
@@ -3853,6 +3892,15 @@ class EventTemplateTests(TestCase):
                 old = Client().get("/cameras/").content.decode()
         self.assertIn('<img class="cam-poster" alt="" src="data:image/jpeg;base64,anBn">', html)
         self.assertIn('src="/cameras/snapshot/cam1/?w=640"', old)
+
+    @patch("cameras.views._cached_poster", return_value=None)
+    @patch("cameras.views._register_streams_with_go2rtc")
+    @patch("cameras.views.get_protect_cameras")
+    def test_camera_pages_hold_the_kiosk_mic_during_sound(self, mock_cameras, _reg, _poster):
+        mock_cameras.return_value = self.CAMS
+        for url in ("/cameras/", "/cameras/popup/cam1/"):
+            with patch("cameras.policy.is_admin", return_value=True):
+                self.assertContains(Client().get(url), "bridge.listenHold(", msg_prefix=url)
 
     @patch("cameras.views._cached_poster", return_value=None)
     @patch("cameras.views._register_streams_with_go2rtc")
