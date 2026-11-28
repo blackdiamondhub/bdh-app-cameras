@@ -156,15 +156,19 @@ def _sync_streams(go2rtc_url, wanted, require_listing=False):
     try:
         req = urllib.request.Request(f'{go2rtc_url}/api/streams')
         with urllib.request.urlopen(req, timeout=5) as response:
-            existing = _stream_sources(json.loads(response.read()))
+            listing = json.loads(response.read())
+        existing, busy = _stream_sources(listing), _busy_streams(listing)
     except (urllib.error.URLError, json.JSONDecodeError, OSError):
         if require_listing:
             return None
-        existing = {}
+        existing, busy = {}, set()
 
+    # A PUT replaces the stream object and orphans its running producers and
+    # viewers, so a stream someone is watching is left alone until it's idle.
     to_register = [
         (name, srcs) for name, srcs in wanted.items()
-        if name not in existing or not set(_as_sources(srcs)) <= existing[name]
+        if name not in existing
+        or (name not in busy and not {_strip_fragment(s) for s in _as_sources(srcs)} <= existing[name])
     ]
     if to_register:
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -206,17 +210,32 @@ def start_stream_keeper():
 
 
 def _stream_sources(data):
-    """Map each go2rtc stream name to the set of its source URLs.
+    """Map each go2rtc stream name to the set of its source URLs, without
+    their ``#`` options.
 
-    go2rtc returns ``{name: {"producers": [{"url": ...}], ...}}``.
+    go2rtc returns ``{name: {"producers": [{"url": ...}], ...}}``. A running
+    producer drops the options from its URL (``…#media=video`` is listed as
+    ``…`` while someone watches), so they can't be compared.
     """
     sources = {}
     for name, info in (data or {}).items():
         producers = info.get('producers') if isinstance(info, dict) else info
         sources[name] = {
-            p.get('url') for p in (producers or []) if isinstance(p, dict)
+            _strip_fragment(p.get('url') or '') for p in (producers or []) if isinstance(p, dict)
         }
     return sources
+
+
+def _busy_streams(data):
+    """Names of the go2rtc streams that have a viewer."""
+    return {
+        name for name, info in (data or {}).items()
+        if isinstance(info, dict) and info.get('consumers')
+    }
+
+
+def _strip_fragment(src):
+    return src.split('#', 1)[0]
 
 
 def _as_sources(srcs):
