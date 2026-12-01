@@ -3191,13 +3191,16 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
 
 class HomepageStatusTests(TestCase):
     @patch("cameras.homepage.get_protect_cameras")
-    def test_counts_all_sites_only_for_owner(self, mock_get):
+    def test_counts_all_sites_only_for_admin(self, mock_get):
         from .homepage import status
         mock_get.return_value = [
             {"name": "Sun Peaks", "cameras": [{}] * 9},
             {"name": "Mercer Island", "cameras": [{}] * 7},
         ]
         self.assertEqual(status().text, "9 cameras")
+        self.assertEqual(status(mode="guest").text, "9 cameras")
+        self.assertEqual(status(mode="admin").text, "16 cameras")
+        # What hubs before SDK 0.57 called the roles.
         self.assertEqual(status(mode="dashboard").text, "9 cameras")
         self.assertEqual(status(mode="owner").text, "16 cameras")
 
@@ -4841,11 +4844,11 @@ class GuestPolicyTests(GuestTestCase):
         self.assertIsNone(policy_mod.event_window(request))
 
     def test_homepage_counts_what_guests_see(self):
-        from bdh_sdk import OWNER
+        from bdh_sdk import ADMIN
         from .homepage import status
         with patch("cameras.homepage.get_protect_cameras", return_value=GUEST_SITES):
             self.assertEqual(status().text, "2 cameras")
-            self.assertEqual(status(mode=OWNER).text, "3 cameras")
+            self.assertEqual(status(mode=ADMIN).text, "3 cameras")
             self.guests(nvrs={"2": {"default": "visible"}})
             self.assertEqual(status().text, "1 camera")
 
