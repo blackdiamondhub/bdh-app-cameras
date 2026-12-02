@@ -1796,12 +1796,12 @@ class PopupTimingTests(TestCase):
             popups.note_push('door1', 'doorbell', started=998.0)
         with patch('cameras.views.time.time', return_value=1005.5):
             line = self._post({'cam': 'door1', 'sent': 4000,
-                               't': {'shown': 3700, 'ws': 1100, 'html': 800, 'answer': 1900}})
+                               't': {'shown': 3700, 'ws': 1100, 'html': 800, 'answer': 1900, 'lowshown': 2100}})
         self.assertIn('Popup timing', line)
         self.assertIn('"push_ms":1500', line)
         self.assertIn('"event_push_ms":2000', line)
         self.assertIn('"kind":"doorbell"', line)
-        self.assertIn('push>nav 1500 | html 800 > ws 1100 > answer 1900 > shown 3700', line)
+        self.assertIn('push>nav 1500 | html 800 > ws 1100 > answer 1900 > lowshown 2100 > shown 3700', line)
 
     def test_report_without_a_recent_push_still_logs_its_stages(self):
         from cameras import popups
@@ -3988,6 +3988,22 @@ class EventTemplateTests(TestCase):
         self.assertNotContains(resp, 'class="poster"')
         mock_register.assert_called_once()
         self.assertEqual(Client().get("/cameras/popup/nope/").status_code, 404)
+
+    @patch("cameras.views._cached_poster", return_value=None)
+    @patch("cameras.views._register_streams_with_go2rtc")
+    @patch("cameras.views.get_protect_cameras")
+    def test_popup_shows_low_quality_until_the_full_stream_has_frames(self, mock_cameras, _register, _poster):
+        # The full stream can be up to 5 s from its next keyframe (#98).
+        mock_cameras.return_value = self.CAMS
+        html = Client().get("/cameras/popup/cam1/").content.decode()
+        self.assertIn('<video-stream class="cam-low" data-stream-name="front_door_low"', html)
+        self.assertIn('<video-stream class="cam-main" data-stream-name="front_door"', html)
+        self.assertLess(html.index('class="cam-low"'), html.index('class="cam-main"'))
+        no_low = [{**self.CAMS[0], 'cameras': [{**self.CAMS[0]['cameras'][0], 'rtsp_url_low': ''}]}]
+        mock_cameras.return_value = no_low
+        html = Client().get("/cameras/popup/cam1/").content.decode()
+        self.assertNotIn('<video-stream class="cam-low"', html)
+        self.assertIn('<video-stream class="cam-main" data-stream-name="front_door"', html)
 
     @patch("cameras.views._cached_poster", return_value=None)
     @patch("cameras.views._register_streams_with_go2rtc")

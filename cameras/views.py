@@ -619,6 +619,9 @@ def popup(request, camera_id):
     return render(request, 'cameras/popup.html', {
         'camera_id': camera_id,
         'stream': listen_stream_name(camera),
+        # Low quality shows first: its keyframes come every second, while the
+        # full stream can take up to 5 s to its next one (issue #98).
+        'low_stream': f"{camera['stream_name']}_low" if camera.get('rtsp_url_low') else '',
         'name': camera['name'],
         'has_mic': camera.get('has_mic', False),
         'talk_stream': (talk_stream_name(camera['stream_name'])
@@ -887,7 +890,7 @@ def rtc_events(request):
 # player got the track, first frame presented, playing, poster hidden, and a
 # player restart if it had one.
 POPUP_STAGES = ('html', 'js', 'ws', 'offer', 'answer', 'ice', 'conn', 'vpkt', 'vkey', 'vdec', 'pcvideo',
-                'frame', 'playing', 'shown', 'restart')
+                'frame', 'playing', 'lowshown', 'shown', 'restart')
 # A report this long after the last push belongs to an older pop-up.
 POPUP_PUSH_WINDOW = 120
 
