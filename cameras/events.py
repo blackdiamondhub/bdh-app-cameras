@@ -225,6 +225,7 @@ async def _push_popup(camera_id, camera_name, ttl, kind="doorbell", sound=None, 
         sound=sound,
         admins_only=admins_only,
     )
+    popups.prefetch_page()
     try:
         if hasattr(alerts, "apush"):
             await alerts.apush(alert)

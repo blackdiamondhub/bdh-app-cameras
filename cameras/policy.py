@@ -29,9 +29,9 @@ FIRST_ONLY = "first_nvr_only"
 
 
 def _state():
-    from bdh_sdk.storage import app_state
+    from . import state
 
-    return app_state("cameras")
+    return state
 
 
 def _since(value):

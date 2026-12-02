@@ -54,15 +54,15 @@ def nvrs():
     settings ``access_host``, ``access_pin`` and ``door_map``; the API key,
     password and Access token are secrets.
     """
-    from bdh_sdk.storage import app_state
+    from . import state
 
-    raw = app_state("cameras").get(NVRS_KEY) or []
+    raw = state.get(NVRS_KEY) or []
     return [n for n in raw if isinstance(n, dict) and n.get("id") and n.get("host")]
 
 
 def save_nvrs(items):
     """Store the NVR list (secrets are set separately) and drop the cached sites."""
-    from bdh_sdk.storage import app_state
+    from . import state
 
     rows = []
     for n in items:
@@ -72,7 +72,7 @@ def save_nvrs(items):
             row["access_pin"] = n.get("access_pin", "")
             row["door_map"] = clean_door_map(n.get("door_map"))
         rows.append(row)
-    app_state("cameras").set(NVRS_KEY, rows)
+    state.set(NVRS_KEY, rows)
     forget_sites()
 
 
@@ -170,9 +170,9 @@ DETECTIONS_KEY = "detections"
 
 
 def _state():
-    from bdh_sdk.storage import app_state
+    from . import state
 
-    return app_state("cameras")
+    return state
 
 
 def settings():
@@ -208,7 +208,7 @@ def video_transport():
     value = settings().get("video_transport")
     if value in ("tcp", "udp"):
         return value
-    return "udp" if app_setting("cameras", "video_transport", "tcp") == "udp" else "tcp"
+    return "udp" if _state().setting("video_transport", "tcp", app_setting) == "udp" else "tcp"
 
 
 def video_mode():

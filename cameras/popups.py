@@ -139,9 +139,9 @@ def clean(raw):
 
 def stored():
     """The config saved from the settings page, or None if it was never saved."""
-    from bdh_sdk.storage import app_state
+    from . import state
 
-    raw = app_state("cameras").get(STATE_KEY)
+    raw = state.get(STATE_KEY)
     return clean(raw) if isinstance(raw, dict) else None
 
 
@@ -167,10 +167,10 @@ def current():
 
 def save(raw):
     """Save a config from the settings page and apply it now. Returns the cleaned config."""
-    from bdh_sdk.storage import app_state
+    from . import state
 
     cfg = clean(raw)
-    app_state("cameras").set(STATE_KEY, cfg)
+    state.set(STATE_KEY, cfg)
     reload()
     return cfg
 
@@ -254,6 +254,17 @@ async def handle(event, trigger, camera_id):
 _pushes = {}
 
 
+def prefetch_page():
+    """Load the settings the pop-up page reads, as its alert goes out.
+
+    The page arrives about half a second after the push; reading these now
+    puts them in the state cache so it doesn't wait on the hub for them.
+    """
+    from . import policy, state
+
+    return state.prefetch(config.SETTINGS_KEY, policy.STATE_KEY, ("setting", "video_transport"))
+
+
 def note_push(camera_id, kind, started=None):
     """Remember when this process last pushed ``camera_id``'s pop-up.
 
@@ -278,6 +289,7 @@ def _push(event, trigger, camera_id):
             return
         from bdh_sdk import alerts
 
+        prefetch_page()
         alerts.push(alerts.Alert(
             app="cameras",
             key=f"doorbell:{cam['camera_id']}",

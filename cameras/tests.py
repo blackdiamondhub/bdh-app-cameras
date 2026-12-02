@@ -5562,3 +5562,104 @@ class AccessApiTests(SimpleTestCase):
         for body in (None, {}, {"data": "x"}):
             with self.assertRaises(access_api.AccessError):
                 access_api.parse_doors(body)
+
+
+# --- Pop-up start-up speed (issue #98) ---
+
+from . import state as state_mod  # noqa: E402
+
+
+class StateCacheTests(SimpleTestCase):
+    """Settings reads go to the hub broker in a container; a pop-up must not pay for each one."""
+
+    def setUp(self):
+        state_mod.forget()
+        self.addCleanup(state_mod.forget)
+        self.store = {"settings": {"video_transport": "udp"}}
+        backend = MagicMock()
+        backend.get.side_effect = lambda key, default=None: self.store.get(key, default)
+        backend.set.side_effect = lambda key, value: self.store.__setitem__(key, value)
+        self.backend = backend
+        self.enterContext(patch.object(state_mod, "app_state", return_value=backend))
+        self.legacy = self.enterContext(patch.object(
+            state_mod, "app_setting", side_effect=lambda app, name, default=None, **kw: default))
+
+    def test_reads_through_the_broker_are_cached_until_the_app_saves(self):
+        with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}):
+            for _ in range(3):
+                self.assertEqual(_config_mod.video_mode(), "webrtc")
+            self.assertEqual(self.backend.get.call_count, 1)
+            _config_mod.save_settings(video_transport="tcp")
+            self.assertEqual(_config_mod.video_mode(), "webrtc/tcp")
+            self.assertIsNone(state_mod.get("missing"))
+            self.assertIsNone(state_mod.get("missing"))
+            self.assertEqual([c.args[0] for c in self.backend.get.call_args_list].count("missing"), 1)
+
+    def test_cached_values_are_copies(self):
+        with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}):
+            state_mod.get("settings")["video_transport"] = "tcp"
+            self.assertEqual(state_mod.get("settings"), {"video_transport": "udp"})
+
+    def test_cache_expires(self):
+        with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}):
+            state_mod.get("settings")
+            self.store["settings"] = {"video_transport": "tcp"}
+            with patch.object(state_mod.time, "monotonic", return_value=time.monotonic() + state_mod.TTL + 1):
+                self.assertEqual(state_mod.get("settings"), {"video_transport": "tcp"})
+
+    def test_no_cache_without_a_broker(self):
+        with patch.dict(os.environ, {"BDH_BROKER_URL": ""}):
+            state_mod.get("settings")
+            state_mod.get("settings")
+        self.assertEqual(self.backend.get.call_count, 2)
+
+    def test_a_push_prefetches_what_the_popup_page_reads(self):
+        self.store["guests"] = {"view": True}
+        del self.store["settings"]  # an old install: the transport is still a flat setting
+        with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}), \
+                patch.object(_config_mod, "app_setting", state_mod.app_setting):
+            popups_mod.prefetch_page().join(5)
+            reads = self.backend.get.call_count + self.legacy.call_count
+            self.assertEqual(reads, 3)
+            self.assertEqual(_config_mod.video_mode(), "webrtc/tcp")
+            self.assertEqual(state_mod.get("guests"), {"view": True})
+            self.assertEqual(self.backend.get.call_count + self.legacy.call_count, reads)
+
+    def test_a_read_that_overlaps_a_save_is_not_cached(self):
+        def slow_read(key, default=None):
+            value = self.store.get(key, default)
+            state_mod.set("settings", {"video_transport": "tcp"})
+            return value
+        with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}):
+            self.backend.get.side_effect = slow_read
+            state_mod.prefetch("settings").join(5)
+            self.backend.get.side_effect = lambda key, default=None: self.store.get(key, default)
+            self.assertEqual(state_mod.get("settings"), {"video_transport": "tcp"})
+
+    def test_no_prefetch_without_a_broker(self):
+        with patch.dict(os.environ, {"BDH_BROKER_URL": ""}):
+            self.assertIsNone(state_mod.prefetch("settings"))
+        self.backend.get.assert_not_called()
+
+
+class PopupPushPrefetchTests(SimpleTestCase):
+    def test_ring_and_trigger_pushes_prefetch_the_page_settings(self):
+        import contextlib
+        import sys
+        import types
+        cam = {"camera_id": "cam1", "name": "Front", "stream_name": "front"}
+        fake = types.ModuleType("bdh_sdk.alerts")
+        fake.Alert = lambda **kw: kw
+        fake.push = MagicMock()
+        with patch.dict(sys.modules, {"bdh_sdk.alerts": fake}), \
+                patch("bdh_sdk.alerts", fake, create=True), \
+                patch.object(popups_mod, "prefetch_page") as prefetch:
+            asyncio.run(ev_mod._push_popup("cam1", "Front", 45))
+            prefetch.assert_called_once_with()
+            prefetch.reset_mock()
+            with patch.object(popups_mod, "_camera_by_id", return_value=cam), \
+                    patch.object(state_mod, "get", return_value=None), \
+                    patch.object(state_mod, "set"), \
+                    contextlib.suppress(Exception):
+                popups_mod._push(MagicMock(topic="ha/state/x", data={}), {}, "cam1")
+            prefetch.assert_called_once_with()
