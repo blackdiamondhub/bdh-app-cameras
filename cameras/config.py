@@ -208,7 +208,7 @@ def video_transport():
     value = settings().get("video_transport")
     if value in ("tcp", "udp"):
         return value
-    return "udp" if app_setting("cameras", "video_transport", "tcp") == "udp" else "tcp"
+    return "udp" if _state().setting("video_transport", "tcp", app_setting) == "udp" else "tcp"
 
 
 def video_mode():

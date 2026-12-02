@@ -254,6 +254,17 @@ async def handle(event, trigger, camera_id):
 _pushes = {}
 
 
+def prefetch_page():
+    """Load the settings the pop-up page reads, as its alert goes out.
+
+    The page arrives about half a second after the push; reading these now
+    puts them in the state cache so it doesn't wait on the hub for them.
+    """
+    from . import policy, state
+
+    return state.prefetch(config.SETTINGS_KEY, policy.STATE_KEY, ("setting", "video_transport"))
+
+
 def note_push(camera_id, kind, started=None):
     """Remember when this process last pushed ``camera_id``'s pop-up.
 
@@ -278,8 +289,7 @@ def _push(event, trigger, camera_id):
             return
         from bdh_sdk import alerts
 
-        from . import warm
-        warm.warm(cam)
+        prefetch_page()
         alerts.push(alerts.Alert(
             app="cameras",
             key=f"doorbell:{cam['camera_id']}",

@@ -5567,7 +5567,6 @@ class AccessApiTests(SimpleTestCase):
 # --- Pop-up start-up speed (issue #98) ---
 
 from . import state as state_mod  # noqa: E402
-from . import warm as warm_mod  # noqa: E402
 
 
 class StateCacheTests(SimpleTestCase):
@@ -5582,6 +5581,8 @@ class StateCacheTests(SimpleTestCase):
         backend.set.side_effect = lambda key, value: self.store.__setitem__(key, value)
         self.backend = backend
         self.enterContext(patch.object(state_mod, "app_state", return_value=backend))
+        self.legacy = self.enterContext(patch.object(
+            state_mod, "app_setting", side_effect=lambda app, name, default=None, **kw: default))
 
     def test_reads_through_the_broker_are_cached_until_the_app_saves(self):
         with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}):
@@ -5612,71 +5613,53 @@ class StateCacheTests(SimpleTestCase):
             state_mod.get("settings")
         self.assertEqual(self.backend.get.call_count, 2)
 
+    def test_a_push_prefetches_what_the_popup_page_reads(self):
+        self.store["guests"] = {"view": True}
+        del self.store["settings"]  # an old install: the transport is still a flat setting
+        with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}), \
+                patch.object(_config_mod, "app_setting", state_mod.app_setting):
+            popups_mod.prefetch_page().join(5)
+            reads = self.backend.get.call_count + self.legacy.call_count
+            self.assertEqual(reads, 3)
+            self.assertEqual(_config_mod.video_mode(), "webrtc/tcp")
+            self.assertEqual(state_mod.get("guests"), {"view": True})
+            self.assertEqual(self.backend.get.call_count + self.legacy.call_count, reads)
 
-class WarmStreamsTests(SimpleTestCase):
-    """A pop-up starts its go2rtc streams as it's pushed, and lets go of them by itself."""
+    def test_a_read_that_overlaps_a_save_is_not_cached(self):
+        def slow_read(key, default=None):
+            value = self.store.get(key, default)
+            state_mod.set("settings", {"video_transport": "tcp"})
+            return value
+        with patch.dict(os.environ, {"BDH_BROKER_URL": "http://hub/_broker"}):
+            self.backend.get.side_effect = slow_read
+            state_mod.prefetch("settings").join(5)
+            self.backend.get.side_effect = lambda key, default=None: self.store.get(key, default)
+            self.assertEqual(state_mod.get("settings"), {"video_transport": "tcp"})
 
-    CAM = {"camera_id": "cam1", "name": "Front", "stream_name": "front", "rtsp_url": "rtsps://nvr/hi",
-           "rtsp_url_low": "rtsps://nvr/lo"}
+    def test_no_prefetch_without_a_broker(self):
+        with patch.dict(os.environ, {"BDH_BROKER_URL": ""}):
+            self.assertIsNone(state_mod.prefetch("settings"))
+        self.backend.get.assert_not_called()
 
-    def _watched(self, **kwargs):
-        watch = MagicMock()
-        with patch.object(warm_mod, "_watch", watch), \
-                patch.object(warm_mod.config, "go2rtc_url", return_value="http://127.0.0.1:11900"), \
-                patch.object(_config_mod, "aec_url", return_value=""):
-            warm_mod.warm(**kwargs).join(5)
-            deadline = time.monotonic() + 5
-            while watch.call_count < 2 and time.monotonic() < deadline:
-                time.sleep(0.01)
-        return sorted(c.args[1] for c in watch.call_args_list)
 
-    def test_warms_the_low_and_full_streams(self):
-        self.assertEqual(self._watched(camera=self.CAM), ["front", "front_low"])
-        with patch("cameras.popups._camera_by_id", return_value=self.CAM):
-            self.assertEqual(self._watched(camera_id="cam1"), ["front", "front_low"])
-
-    def test_ring_and_trigger_pushes_warm_the_streams(self):
+class PopupPushPrefetchTests(SimpleTestCase):
+    def test_ring_and_trigger_pushes_prefetch_the_page_settings(self):
         import contextlib
         import sys
         import types
+        cam = {"camera_id": "cam1", "name": "Front", "stream_name": "front"}
         fake = types.ModuleType("bdh_sdk.alerts")
         fake.Alert = lambda **kw: kw
         fake.push = MagicMock()
         with patch.dict(sys.modules, {"bdh_sdk.alerts": fake}), \
                 patch("bdh_sdk.alerts", fake, create=True), \
-                patch.object(warm_mod, "warm") as warm:
+                patch.object(popups_mod, "prefetch_page") as prefetch:
             asyncio.run(ev_mod._push_popup("cam1", "Front", 45))
-            warm.assert_called_once_with(camera_id="cam1")
-            warm.reset_mock()
-            with patch.object(popups_mod, "_camera_by_id", return_value=self.CAM), \
+            prefetch.assert_called_once_with()
+            prefetch.reset_mock()
+            with patch.object(popups_mod, "_camera_by_id", return_value=cam), \
                     patch.object(state_mod, "get", return_value=None), \
                     patch.object(state_mod, "set"), \
                     contextlib.suppress(Exception):
                 popups_mod._push(MagicMock(topic="ha/state/x", data={}), {}, "cam1")
-            warm.assert_called_once_with(self.CAM)
-
-    def test_watch_ends_by_itself(self):
-        import http.server
-        import threading
-
-        class Endless(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                try:
-                    while True:
-                        self.wfile.write(b"x" * 1024)
-                        time.sleep(0.01)
-                except OSError:
-                    pass
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endless)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        start = time.monotonic()
-        warm_mod._watch(f"http://127.0.0.1:{server.server_port}", "front", 0.5)
-        self.assertLess(time.monotonic() - start, 3)
+            prefetch.assert_called_once_with()
