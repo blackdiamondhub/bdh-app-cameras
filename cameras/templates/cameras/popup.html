@@ -15,6 +15,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
        presented real frames (see waitFrame), so the pop-up never shows black. */
     .poster { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
     video-stream { position: relative; }
+    /* Low quality stand-in under the full stream until that has frames. */
+    video-stream.cam-low { position: absolute; inset: 0; }
     video-stream:not(.has-frame) video { opacity: 0; }
     video::-webkit-media-controls { display: none !important; }
     /* go2rtc's built-in mode badge ("RTC" / "MSE") */
@@ -53,7 +55,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
 <body data-state="connecting">
 {% if poster %}<img class="poster" alt="" src="{{ poster }}">{% endif %}
 <div class="cam-card" data-camera-id="{{ camera_id }}"{% if has_mic %} data-has-mic="1"{% endif %}{% if talk_stream %} data-talk-stream="{{ talk_stream }}"{% endif %}>
-<video-stream data-stream-name="{{ stream }}" data-mode="{{ video_mode }}" data-fallback-mode="mse"></video-stream>
+{% if low_stream %}<video-stream class="cam-low" data-stream-name="{{ low_stream }}" data-mode="{{ video_mode }}"></video-stream>{% endif %}
+<video-stream class="cam-main" data-stream-name="{{ stream }}" data-mode="{{ video_mode }}" data-fallback-mode="mse"></video-stream>
 {% if has_mic %}<button type="button" class="cam-spk" aria-label="Sound"><svg class="spk-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg><svg class="spk-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.6 3 2.7-2.7-1.4-1.4-2.7 2.7-2.7-2.7-1.4 1.4 2.7 2.7-2.7 2.7 1.4 1.4 2.7-2.7 2.7 2.7 1.4-1.4z"/></svg></button>{% endif %}
 {% if talk_stream %}<div class="cam-talk-ring"></div>
 <div class="cam-talk-pill"><span class="talk-bars"><span></span><span></span><span></span><span></span><span></span></span><span class="talk-label">Talking</span><span class="talk-timer">0:00</span></div>
@@ -73,7 +76,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
     card._soundOn = !!card.dataset.hasMic;
     if (bridge && typeof bridge.talkStart === 'function' && card.dataset.talkStream) card.classList.add('can-talk');
     function applyAudio() {
-        const v = card.querySelector('video-stream')?.video;
+        const v = card.querySelector('video-stream.cam-main')?.video;
         if (v) v.muted = !card._soundOn;
         const btn = card.querySelector('.cam-spk');
         if (!btn) return;
@@ -270,6 +273,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
                 el.classList.add('has-frame');
                 mark('shown');
                 T.size = [v.videoWidth, v.videoHeight];
+                dropLow();
                 sendTiming('shown');
             }
             else v.requestVideoFrameCallback(check);
@@ -346,8 +350,47 @@ repainting animations stall WebRTC video decode. See README "Display performance
         }, 500);
     }
 
+    // The low quality stream keyframes every second, so it shows well before
+    // the full one (which only decodes from its next keyframe, up to 5 s
+    // away). It plays silently underneath until the full stream has frames,
+    // then goes away; it has no watchdog of its own.
+    function startLow(el) {
+        el.background = true;
+        el.mode = el.dataset.mode;
+        el.media = 'video';
+        el.src = `${watchUrl}?src=${encodeURIComponent(el.dataset.streamName)}`;
+        const v = el.video;
+        if (!v) return;
+        v.muted = true;
+        v.controls = false;
+        v.playsInline = true;
+        v.addEventListener('playing', () => {
+            document.body.dataset.state = 'live';
+            if (!v.requestVideoFrameCallback) { el.classList.add('has-frame'); mark('lowshown'); return; }
+            let seen = 0;
+            const check = () => {
+                if (!el.isConnected) return;
+                if (++seen >= 2 && v.videoWidth) {
+                    el.classList.add('has-frame');
+                    mark('lowshown');
+                    T.lowSize = [v.videoWidth, v.videoHeight];
+                } else v.requestVideoFrameCallback(check);
+            };
+            v.requestVideoFrameCallback(check);
+        }, {once: true});
+    }
+
+    function dropLow() {
+        const low = document.querySelector('video-stream.cam-low');
+        if (!low) return;
+        low.remove();
+        teardown(low);
+    }
+
     const card = document.querySelector('.cam-card');
-    const el = document.querySelector('video-stream');
+    const low = document.querySelector('video-stream.cam-low');
+    if (low) startLow(low);
+    const el = document.querySelector('video-stream.cam-main');
     start(el, el.dataset.mode);
 </script>
 {% include "cameras/_listen_hold_script.html" %}
