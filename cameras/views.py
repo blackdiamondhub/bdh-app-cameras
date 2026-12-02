@@ -840,7 +840,7 @@ def door_unlock(request):
 RTC_DIAG_MAX_BYTES = 16 * 1024
 
 
-def _log_diag(request, label):
+def _log_diag(request, label, enrich=None):
     """Log a browser diagnostics JSON object as one line under ``label``."""
     if len(request.body) > RTC_DIAG_MAX_BYTES:
         return JsonResponse({'error': 'too large'}, status=413)
@@ -850,6 +850,8 @@ def _log_diag(request, label):
         return JsonResponse({'error': 'bad json'}, status=400)
     if not isinstance(data, dict):
         return JsonResponse({'error': 'bad json'}, status=400)
+    if enrich:
+        data = enrich(data)
     logger.warning(
         "%s from %s: %s",
         label,
@@ -877,6 +879,68 @@ def rtc_events(request):
     reach the log even though the page dies.
     """
     return _log_diag(request, "Stream events")
+
+
+# Pop-up stages the page reports (ms since its navigation started): page served,
+# player script loaded, player socket open, offer sent, go2rtc's WebRTC answer,
+# ICE and peer connected, first video packet, first keyframe and frame decoded,
+# player got the track, first frame presented, playing, poster hidden, and a
+# player restart if it had one.
+POPUP_STAGES = ('html', 'js', 'ws', 'offer', 'answer', 'ice', 'conn', 'vpkt', 'vkey', 'vdec', 'pcvideo',
+                'frame', 'playing', 'shown', 'restart')
+# A report this long after the last push belongs to an older pop-up.
+POPUP_PUSH_WINDOW = 120
+
+
+def _with_push_times(data):
+    """Add the push-to-page times, measured on this server's clock.
+
+    ``sent`` is the page's clock when it posted (ms since its navigation
+    started), so the navigation started ``sent`` ms before this request
+    arrived; the display's own clock never comes into it.
+    """
+    sent, cam = data.get('sent'), data.get('cam')
+    push = popups.last_push(cam) if isinstance(cam, str) else None
+    if not push or not isinstance(sent, (int, float)) or isinstance(sent, bool):
+        return data
+    pushed, kind, started = push
+    nav = time.time() - sent / 1000
+    if not -5 < nav - pushed < POPUP_PUSH_WINDOW:
+        return data
+    data['push_ms'] = round((nav - pushed) * 1000)
+    data['kind'] = kind
+    if started:
+        data['event_push_ms'] = round((pushed - started) * 1000)
+    return data
+
+
+def _popup_summary(data):
+    """``push>nav 950 | html 800 > ws 1100 > ... > shown 3700`` in ms, or ''.
+
+    ``push>nav`` is from the push to this page starting to load; the stages
+    are from that start, in the order they happened.
+    """
+    t = data.get('t')
+    if not isinstance(t, dict):
+        return ''
+    stages = sorted((t[k], k) for k in POPUP_STAGES
+                    if isinstance(t.get(k), (int, float)) and not isinstance(t.get(k), bool))
+    out = ' > '.join(f"{k} {round(v)}" for v, k in stages)
+    return f"push>nav {data['push_ms']} | {out}" if 'push_ms' in data else out
+
+
+@require_POST
+def popup_timing(request):
+    """Log how long each stage of a pop-up's start took (issue #98).
+
+    The pop-up page posts this once its video shows (or gives up), so every
+    ring or detection logs where its seconds went.
+    """
+    def enrich(data):
+        data = _with_push_times(data)
+        data['summary'] = _popup_summary(data)
+        return data
+    return _log_diag(request, "Popup timing", enrich)
 
 
 # ---- Pop-ups settings page ---------------------------------------------------

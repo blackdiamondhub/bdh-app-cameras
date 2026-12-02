@@ -251,6 +251,24 @@ async def handle(event, trigger, camera_id):
     await asyncio.to_thread(_push, event, trigger, camera_id)
 
 
+_pushes = {}
+
+
+def note_push(camera_id, kind, started=None):
+    """Remember when this process last pushed ``camera_id``'s pop-up.
+
+    The pop-up page's timing report (``views.popup_timing``) is lined up
+    against it on the server's clock, so the display's clock doesn't matter.
+    ``started`` is when the triggering event started, if known (epoch s).
+    """
+    _pushes[camera_id] = (time.time(), kind, started)
+
+
+def last_push(camera_id):
+    """``(pushed, kind, started)`` from the last :func:`note_push` for the camera, or None."""
+    return _pushes.get(camera_id)
+
+
 def _push(event, trigger, camera_id):
     close_old_connections()
     try:
@@ -269,6 +287,7 @@ def _push(event, trigger, camera_id):
             sound=trigger.get("sound", TRIGGER_SOUND),
             admins_only=camera_admins_only(cam["camera_id"]),
         ))
+        note_push(cam["camera_id"], "trigger")
     except Exception:
         logger.exception("Event pop-up for %s failed", event.topic)
     finally:
