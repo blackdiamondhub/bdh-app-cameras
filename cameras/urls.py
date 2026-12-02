@@ -9,6 +9,7 @@ urlpatterns = [
     path('go2rtc/<str:name>', views.go2rtc_script, name='camera_go2rtc_script'),
     path('diag/rtc/', views.rtc_diag, name='camera_rtc_diag'),
     path('diag/events/', views.rtc_events, name='camera_rtc_events'),
+    path('diag/popup/', views.popup_timing, name='camera_popup_timing'),
     path('events/', views.events_json, name='camera_events'),
     path('events/<str:event_id>/thumb/', views.event_thumb, name='camera_event_thumb'),
     path('snapshot/<str:camera_id>/', views.snapshot, name='camera_snapshot'),

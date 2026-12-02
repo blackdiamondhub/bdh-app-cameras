@@ -1772,6 +1772,76 @@ class RtcDiagViewTests(TestCase):
         self.assertIn('Stream events', logs.output[0])
         self.assertIn('"ms":900', logs.output[0])
 
+
+class PopupTimingTests(TestCase):
+    """A pop-up reports how long each stage of its start took (issue #98)."""
+
+    def setUp(self):
+        from cameras import popups
+        popups._pushes.clear()
+        self.addCleanup(popups._pushes.clear)
+
+    def _post(self, body):
+        with self.assertLogs('cameras.views', 'WARNING') as logs:
+            response = self.client.post('/cameras/diag/popup/', data=json.dumps(body),
+                                        content_type='application/json')
+        self.assertEqual(response.status_code, 204)
+        return logs.output[0]
+
+    def test_lines_the_page_up_with_the_push_on_the_server_clock(self):
+        from cameras import popups
+        # The page's navigation started 1.5 s after the push and it posted
+        # 4 s into its life; its own clock never comes into it.
+        with patch('cameras.popups.time.time', return_value=1000.0):
+            popups.note_push('door1', 'doorbell', started=998.0)
+        with patch('cameras.views.time.time', return_value=1005.5):
+            line = self._post({'cam': 'door1', 'sent': 4000,
+                               't': {'shown': 3700, 'ws': 1100, 'html': 800, 'answer': 1900}})
+        self.assertIn('Popup timing', line)
+        self.assertIn('"push_ms":1500', line)
+        self.assertIn('"event_push_ms":2000', line)
+        self.assertIn('"kind":"doorbell"', line)
+        self.assertIn('push>nav 1500 | html 800 > ws 1100 > answer 1900 > shown 3700', line)
+
+    def test_report_without_a_recent_push_still_logs_its_stages(self):
+        from cameras import popups
+        with patch('cameras.popups.time.time', return_value=1000.0):
+            popups.note_push('door1', 'person')
+        with patch('cameras.views.time.time', return_value=2000.0):
+            line = self._post({'cam': 'door1', 'sent': 3000, 't': {'html': 700, 'bogus': True}})
+        self.assertNotIn('push_ms', line)
+        self.assertIn('"summary":"html 700"', line)
+
+    def _fake_alerts(self, push):
+        import contextlib
+        import sys
+        import types
+        fake = types.ModuleType('bdh_sdk.alerts')
+        fake.Alert = lambda **kw: kw
+        fake.push = push
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.dict(sys.modules, {'bdh_sdk.alerts': fake}))
+        stack.enter_context(patch('bdh_sdk.alerts', fake, create=True))
+        return stack
+
+    def test_ring_push_is_noted_for_the_timing_report(self):
+        import asyncio
+        from cameras import popups
+        with self._fake_alerts(MagicMock()):
+            asyncio.run(ev_mod._push_popup('cam1', 'Front', 45, 'person',
+                                           started=datetime(2026, 1, 1, tzinfo=dt_tz.utc)))
+        pushed, kind, started = popups.last_push('cam1')
+        self.assertEqual(kind, 'person')
+        self.assertEqual(started, datetime(2026, 1, 1, tzinfo=dt_tz.utc).timestamp())
+
+    def test_failed_push_is_not_noted(self):
+        import asyncio
+        from cameras import popups
+        with self._fake_alerts(MagicMock(side_effect=RuntimeError('down'))), \
+                self.assertLogs('cameras.events', 'ERROR'):
+            asyncio.run(ev_mod._push_popup('cam1', 'Front', 45))
+        self.assertIsNone(popups.last_push('cam1'))
+
 # --- PTZ template tests ---
 
 @override_settings(
@@ -3365,7 +3435,7 @@ class RingAlertTests(TestCase):
                "start": datetime.now(dt_tz.utc) - timedelta(seconds=seconds_ago), "end": None, "score": 0}
         pushed = []
 
-        async def fake_push(*args):
+        async def fake_push(*args, **kw):
             pushed.append(args)
         with patch.object(ev_mod, "_push_popup", fake_push), \
                 patch("cameras.popups.camera_kinds", return_value=list(wanted)), \
@@ -3425,7 +3495,7 @@ class RingAlertTests(TestCase):
             return await save() if fn is ev_mod._save else fn(*args)
         self.worker._in_db = in_db
 
-        async def fake_push(*args):
+        async def fake_push(*args, **kw):
             pushed.append(args)
         with patch.object(ev_mod, "_push_popup", fake_push), \
                 patch("cameras.popups.camera_kinds", return_value=["doorbell"]), \
@@ -3464,7 +3534,7 @@ class RingAlertTests(TestCase):
             return [] if fn is ev_mod._save else fn(*args)
         self.worker._in_db = in_db
 
-        async def fake_push(*args):
+        async def fake_push(*args, **kw):
             pushed.append(args)
 
         async def both():
@@ -4866,7 +4936,7 @@ class GuestEndpointTests(GuestTestCase):
     camera) or EXEMPT, so one can't be added without thinking about guests.
     """
     EXEMPT = {
-        "camera_rtc_diag", "camera_rtc_events",  # browser diagnostics posted to the log
+        "camera_rtc_diag", "camera_rtc_events", "camera_popup_timing",  # browser diagnostics posted to the log
         "camera_go2rtc_script",  # go2rtc's player code
     }
     SETTINGS = {"cameras_settings", "cameras_popups", "cameras_guests", "cameras_popup_entities",

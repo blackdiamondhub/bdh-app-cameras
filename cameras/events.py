@@ -209,7 +209,8 @@ def _popup_settings(camera_id, kinds):
             popups.camera_admins_only(camera_id))
 
 
-async def _push_popup(camera_id, camera_name, ttl, kind="doorbell", sound=None, admins_only=False):
+async def _push_popup(camera_id, camera_name, ttl, kind="doorbell", sound=None, admins_only=False,
+                      started=None):
     try:
         from bdh_sdk import alerts
     except ImportError:
@@ -231,6 +232,8 @@ async def _push_popup(camera_id, camera_name, ttl, kind="doorbell", sound=None, 
             await asyncio.get_running_loop().run_in_executor(None, alerts.push, alert)
     except Exception:
         logger.exception("Camera pop-up failed")
+        return
+    popups.note_push(camera_id, kind, started.timestamp() if started else None)
 
 
 def _without_av():
@@ -439,7 +442,7 @@ class SiteWorker:
         name = self.names.get(row["camera_id"], "")
 
         async def push():
-            await _push_popup(row["camera_id"], name, ttl, kind, sound, admins_only)
+            await _push_popup(row["camera_id"], name, ttl, kind, sound, admins_only, started=row["start"])
             total = (datetime.now(timezone.utc) - row["start"]).total_seconds()
             logger.info("%s pop-up for %s pushed %.1fs after the event started (Protect told us after %.1fs)",
                         kind, name or row["camera_id"], total, lag)

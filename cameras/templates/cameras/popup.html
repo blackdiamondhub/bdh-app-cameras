@@ -118,8 +118,110 @@ repainting animations stall WebRTC video decode. See README "Display performance
 </script>
 <script type="module">
     const watchUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}{{ watch_path }}`;
+
+    // Stage timings for this pop-up's start (issue #98), posted once when the
+    // video shows or the pop-up gives up. Times are ms since this page's
+    // navigation started; the server lines them up with its push.
+    const TIMING_URL = '{% url "camera_popup_timing" %}';
+    const T = {cam: document.querySelector('.cam-card').dataset.cameraId, t: {}, n: {lc: 0, rc: 0}, attempts: 0};
+    const mark = k => { if (T.t[k] === undefined) T.t[k] = Math.round(performance.now()); };
+    const navEntry = performance.getEntriesByType('navigation')[0];
+    if (navEntry) {
+        T.nav = {req: Math.round(navEntry.requestStart), resp: Math.round(navEntry.responseStart)};
+        T.t.html = Math.round(navEntry.responseEnd);
+    }
+    let timingPc = null, timingPoll = 0, timingSent = false;
+    const STAT_KEYS = ['kind', 'bytesReceived', 'packetsReceived', 'packetsLost', 'framesReceived', 'framesDecoded',
+        'keyFramesDecoded', 'framesDropped', 'frameWidth', 'frameHeight', 'framesPerSecond', 'pliCount', 'firCount',
+        'nackCount', 'jitterBufferDelay', 'jitterBufferEmittedCount', 'totalDecodeTime', 'decoderImplementation'];
+    const pick = (s, keys) => Object.fromEntries(keys.filter(k => s[k] !== undefined).map(k => [k, s[k]]));
+
+    function sendTiming(why) {
+        if (timingSent) return;
+        timingSent = true;
+        clearInterval(timingPoll);
+        T.why = why;
+        const post = () => {
+            T.sent = Math.round(performance.now());
+            fetch(TIMING_URL, {
+                method: 'POST', body: JSON.stringify(T), keepalive: true,
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+            }).catch(() => {});
+        };
+        if (!timingPc || timingPc.connectionState === 'closed') { post(); return; }
+        timingPc.getStats().then(stats => {
+            T.stats = [];
+            stats.forEach(s => {
+                if (s.type === 'inbound-rtp') T.stats.push(pick(s, STAT_KEYS));
+                if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {
+                    const side = id => pick(stats.get(id) || {}, ['candidateType', 'protocol']);
+                    T.pair = {rtt: s.currentRoundTripTime, local: side(s.localCandidateId), remote: side(s.remoteCandidateId)};
+                }
+            });
+        }).catch(e => { T.statsErr = String(e); }).finally(post);
+    }
+    window.addEventListener('pagehide', () => sendTiming('closed'));
+    setTimeout(() => sendTiming('timeout'), 25000);
+
+    function watchPc(pc) {
+        timingPc = pc;
+        pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') mark('gathered'); });
+        pc.addEventListener('iceconnectionstatechange', () => {
+            if (['connected', 'completed'].includes(pc.iceConnectionState)) mark('ice');
+        });
+        pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'connected') mark('conn'); });
+        clearInterval(timingPoll);
+        // First video packet, first keyframe and first decoded frame; frames
+        // received before the first decode were dropped waiting for a keyframe.
+        timingPoll = setInterval(() => {
+            if (timingSent || pc.connectionState === 'closed') { clearInterval(timingPoll); return; }
+            pc.getStats().then(stats => stats.forEach(s => {
+                if (s.type !== 'inbound-rtp') return;
+                if (s.kind === 'audio') { if (s.bytesReceived > 0) mark('apkt'); return; }
+                if (s.bytesReceived > 0) mark('vpkt');
+                if (s.keyFramesDecoded > 0) mark('vkey');
+                if (s.framesDecoded > 0 && T.t.vdec === undefined) {
+                    mark('vdec');
+                    T.firstDecode = pick(s, ['framesReceived', 'framesDecoded', 'keyFramesDecoded', 'pliCount', 'firCount']);
+                }
+            })).catch(() => {});
+        }, 100);
+    }
+
+    // Wrap the player's own steps (go2rtc's video-rtc.js) on this element.
+    function instrument(el) {
+        T.attempts += 1;
+        const proto = Object.getPrototypeOf(el);
+        el.onopen = function () {
+            mark('ws');
+            this.ws.addEventListener('message', ev => {
+                if (typeof ev.data !== 'string') { mark('bin'); return; }
+                let msg;
+                try { msg = JSON.parse(ev.data); } catch (e) { return; }
+                if (msg.type === 'webrtc/answer') mark('answer');
+                else if (msg.type === 'webrtc/candidate') { T.n.rc += 1; mark('rcand'); }
+                else if (msg.type === 'error') T.err = String(msg.value).slice(0, 200);
+            });
+            const modes = proto.onopen.call(this);
+            if (this.pc) watchPc(this.pc);
+            return modes;
+        };
+        el.send = function (value) {
+            if (value && value.type === 'webrtc/offer') mark('offer');
+            else if (value && value.type === 'webrtc/candidate') T.n.lc += 1;
+            return proto.send.call(this, value);
+        };
+        el.onpcvideo = function (video2) {
+            mark('pcvideo');
+            const out = proto.onpcvideo.call(this, video2);
+            this.video?.requestVideoFrameCallback?.(() => mark('frame'));
+            return out;
+        };
+    }
+
     await import('{% url "camera_go2rtc_script" "video-stream.js" %}');
     await customElements.whenDefined('video-stream');
+    mark('js');
     const WEBRTC_TIMEOUT = 6000;
     // Self-healing: a popup can stay open for minutes, and the stream may
     // die underneath it (go2rtc restart, network blip, decoder stall).  If
@@ -142,6 +244,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
     }
 
     function replace(el, mode) {
+        mark('restart');
         const next = el.cloneNode(false);
         next.classList.remove('has-frame');
         el.replaceWith(next);
@@ -162,7 +265,13 @@ repainting animations stall WebRTC video decode. See README "Display performance
         let seen = 0;
         const check = () => {
             if (!el._frameWait) return;
-            if (++seen >= 2 && v.videoWidth) { el._frameWait = false; el.classList.add('has-frame'); }
+            if (++seen >= 2 && v.videoWidth) {
+                el._frameWait = false;
+                el.classList.add('has-frame');
+                mark('shown');
+                T.size = [v.videoWidth, v.videoHeight];
+                sendTiming('shown');
+            }
             else v.requestVideoFrameCallback(check);
         };
         v.requestVideoFrameCallback(check);
@@ -174,6 +283,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
     function start(el, mode) {
         el.background = true;
         el.mode = mode;
+        T.mode = mode;
+        instrument(el);
         el.src = `${watchUrl}?src=${encodeURIComponent(el.dataset.streamName)}`;
         const v = el.video;
         let live = false;
@@ -188,7 +299,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
                 if (v.muted && card._soundOn && el.isConnected) { card._soundOn = false; window.bdhPopupAudio(); }
             });
             v.playsInline = true;
-            v.addEventListener('playing', () => { live = true; restarts = 0; document.body.dataset.state = 'live'; waitFrame(el); });
+            v.addEventListener('playing', () => { mark('playing'); live = true; restarts = 0; document.body.dataset.state = 'live'; waitFrame(el); });
             v.addEventListener('timeupdate', () => { if (!v.paused) waitFrame(el); });
             v.addEventListener('emptied', () => { el._frameWait = false; el.classList.remove('has-frame'); });
             v.addEventListener('waiting', () => { document.body.dataset.state = 'connecting'; });
