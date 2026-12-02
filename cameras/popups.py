@@ -139,9 +139,9 @@ def clean(raw):
 
 def stored():
     """The config saved from the settings page, or None if it was never saved."""
-    from bdh_sdk.storage import app_state
+    from . import state
 
-    raw = app_state("cameras").get(STATE_KEY)
+    raw = state.get(STATE_KEY)
     return clean(raw) if isinstance(raw, dict) else None
 
 
@@ -167,10 +167,10 @@ def current():
 
 def save(raw):
     """Save a config from the settings page and apply it now. Returns the cleaned config."""
-    from bdh_sdk.storage import app_state
+    from . import state
 
     cfg = clean(raw)
-    app_state("cameras").set(STATE_KEY, cfg)
+    state.set(STATE_KEY, cfg)
     reload()
     return cfg
 
@@ -278,6 +278,8 @@ def _push(event, trigger, camera_id):
             return
         from bdh_sdk import alerts
 
+        from . import warm
+        warm.warm(cam)
         alerts.push(alerts.Alert(
             app="cameras",
             key=f"doorbell:{cam['camera_id']}",

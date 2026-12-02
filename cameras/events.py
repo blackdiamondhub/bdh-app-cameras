@@ -225,6 +225,8 @@ async def _push_popup(camera_id, camera_name, ttl, kind="doorbell", sound=None, 
         sound=sound,
         admins_only=admins_only,
     )
+    from . import warm
+    warm.warm(camera_id=camera_id)
     try:
         if hasattr(alerts, "apush"):
             await alerts.apush(alert)
