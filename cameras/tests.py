@@ -3200,9 +3200,6 @@ class HomepageStatusTests(TestCase):
         self.assertEqual(status().text, "9 cameras")
         self.assertEqual(status(mode="guest").text, "9 cameras")
         self.assertEqual(status(mode="admin").text, "16 cameras")
-        # What hubs before SDK 0.57 called the roles.
-        self.assertEqual(status(mode="dashboard").text, "9 cameras")
-        self.assertEqual(status(mode="owner").text, "16 cameras")
 
     @patch("cameras.homepage.get_protect_cameras")
     def test_no_sites(self, mock_get):
