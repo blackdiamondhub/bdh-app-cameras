@@ -2934,6 +2934,55 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertTrue(self._shown(card, '.cam-spk'))
         self.assertFalse(self._shown(card, '.cam-talk'))
 
+    def _popup_offers(self, query=''):
+        """Open door1's pop-up and return the media each WebRTC offer asked for."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._patch_talk_cams(bridge=False)
+        script = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': """
+            window.__offers = [];
+            const send = WebSocket.prototype.send;
+            WebSocket.prototype.send = function (data) {
+                try {
+                    const m = JSON.parse(data);
+                    if (m.type === 'webrtc/offer')
+                        __offers.push((m.value.match(/^m=(\\w+)/gm) || []).map(l => l.slice(2)).sort().join(','));
+                } catch (e) {}
+                return send.call(this, data);
+            };
+        """})
+        self.addCleanup(self.driver.execute_cdp_cmd,
+                        'Page.removeScriptToEvaluateOnNewDocument', script)
+        self.driver.get(f'{self.live_server_url}/cameras/popup/door1/{query}')
+        card = WebDriverWait(self.driver, 10).until(
+            lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card'))
+        want = 1 if query else 2
+        WebDriverWait(self.driver, 15).until(
+            lambda d: len(d.execute_script("return __offers")) >= want)
+        return card, sorted(self.driver.execute_script("return __offers"))
+
+    def test_popup_plays_sound_on_its_own_connection(self):
+        """Sound and picture come over separate peer connections, so the
+        browser can't hold the first video frames back to line them up with
+        the echo canceller's buffered audio (issue #98). The speaker button
+        mutes the sound player; the picture player stays silent."""
+        from selenium.webdriver.common.by import By
+
+        card, offers = self._popup_offers()
+        self.assertEqual(offers, ['audio', 'video'])
+        muted = "return [...document.querySelectorAll('video-stream')].map(e => [e.className.split(' ')[0], e.video.muted])"
+        self.assertEqual(dict(self.driver.execute_script(muted)), {'cam-main': True, 'cam-audio': False})
+        card.find_element(By.CSS_SELECTOR, '.cam-spk').click()
+        self.assertEqual(dict(self.driver.execute_script(muted)), {'cam-main': True, 'cam-audio': True})
+
+    def test_popup_av_joint_keeps_one_connection(self):
+        """?av=joint (for A/B timing) is the old single connection with both."""
+        _, offers = self._popup_offers('?av=joint')
+        self.assertEqual(offers, ['audio,video'])
+        self.assertEqual(self.driver.execute_script(
+            "return document.querySelectorAll('video-stream.cam-audio').length"), 0)
+
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
         from selenium.webdriver.common.by import By

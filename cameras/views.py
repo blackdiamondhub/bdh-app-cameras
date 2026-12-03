@@ -890,7 +890,7 @@ def rtc_events(request):
 # player got the track, first frame presented, playing, poster hidden, and a
 # player restart if it had one.
 POPUP_STAGES = ('html', 'js', 'ws', 'offer', 'answer', 'ice', 'conn', 'vpkt', 'vkey', 'vdec', 'pcvideo',
-                'frame', 'playing', 'lowshown', 'shown', 'restart')
+                'frame', 'playing', 'apkt', 'aplay', 'lowshown', 'shown', 'restart')
 # A report this long after the last push belongs to an older pop-up.
 POPUP_PUSH_WINDOW = 120
 
