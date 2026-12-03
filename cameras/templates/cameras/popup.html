@@ -77,11 +77,14 @@ repainting animations stall WebRTC video decode. See README "Display performance
     const bridge = window.BDHDisplay;
     const card = document.querySelector('.cam-card');
     card._soundOn = !!card.dataset.hasMic;
-    // The sound plays from its own player (.cam-audio) on its own peer
-    // connection, so the browser doesn't hold the first video frames back to
-    // line them up with the echo canceller's buffered audio (issue #98).
-    // ?av=joint keeps sound and picture on one connection, for comparison.
-    if (new URLSearchParams(location.search).get('av') === 'joint') card.querySelector('.cam-audio')?.remove();
+    // Sound and picture share one peer connection. Debug switches for timing
+    // A/Bs (issue #98): ?av=split plays the sound from its own player
+    // (.cam-audio) on a second connection; ?low=0 drops the low quality
+    // stand-in; ?udp=1 lets WebRTC use UDP whatever the transport setting.
+    const debug = new URLSearchParams(location.search);
+    if (debug.get('av') !== 'split') card.querySelector('.cam-audio')?.remove();
+    if (debug.get('low') === '0') card.querySelector('.cam-low')?.remove();
+    if (debug.get('udp') === '1') card.querySelectorAll('video-stream[data-mode]').forEach(e => { e.dataset.mode = e.dataset.mode.replace('/tcp', ''); });
     if (bridge && typeof bridge.talkStart === 'function' && card.dataset.talkStream) card.classList.add('can-talk');
     function applyAudio() {
         const main = card.querySelector('video-stream.cam-main')?.video;
@@ -309,6 +312,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
         instrument(el);
         const split = !!document.querySelector('video-stream.cam-audio');
         T.av = split ? 'split' : 'joint';
+        T.low = !!document.querySelector('video-stream.cam-low');
         if (split) el.media = 'video';
         el.src = `${watchUrl}?src=${encodeURIComponent(el.dataset.streamName)}`;
         const v = el.video;
