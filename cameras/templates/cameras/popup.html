@@ -312,6 +312,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
         const split = !!document.querySelector('video-stream.cam-audio');
         T.av = split ? 'split' : 'joint';
         T.low = !!document.querySelector('video-stream.cam-low');
+        T.stream = el.dataset.streamName;
         if (split) el.media = 'video';
         el.src = `${watchUrl}?src=${encodeURIComponent(el.dataset.streamName)}`;
         const v = el.video;

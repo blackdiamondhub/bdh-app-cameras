@@ -618,7 +618,9 @@ def popup(request, camera_id):
     _register_streams_with_go2rtc(config.go2rtc_url(), [camera])
     return render(request, 'cameras/popup.html', {
         'camera_id': camera_id,
-        'stream': listen_stream_name(camera),
+        # ?aec=0 (timing A/B, issue #98) plays the camera's own stream, no echo canceller.
+        'stream': (camera['stream_name'] if request.GET.get('aec') == '0'
+                   else listen_stream_name(camera)),
         # The low quality stand-in rarely showed before the full stream and
         # slowed every pop-up by ~200 ms (issue #98); ?low=1 brings it back.
         'low_stream': (f"{camera['stream_name']}_low"
