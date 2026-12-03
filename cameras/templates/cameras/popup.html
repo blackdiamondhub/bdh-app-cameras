@@ -17,6 +17,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
     video-stream { position: relative; }
     /* Low quality stand-in under the full stream until that has frames. */
     video-stream.cam-low { position: absolute; inset: 0; }
+    /* Sound only; kept rendered (not display:none) so it plays like any video. */
+    video-stream.cam-audio { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
     video-stream:not(.has-frame) video { opacity: 0; }
     video::-webkit-media-controls { display: none !important; }
     /* go2rtc's built-in mode badge ("RTC" / "MSE") */
@@ -57,6 +59,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
 <div class="cam-card" data-camera-id="{{ camera_id }}"{% if has_mic %} data-has-mic="1"{% endif %}{% if talk_stream %} data-talk-stream="{{ talk_stream }}"{% endif %}>
 {% if low_stream %}<video-stream class="cam-low" data-stream-name="{{ low_stream }}" data-mode="{{ video_mode }}"></video-stream>{% endif %}
 <video-stream class="cam-main" data-stream-name="{{ stream }}" data-mode="{{ video_mode }}" data-fallback-mode="mse"></video-stream>
+{% if has_mic %}<video-stream class="cam-audio" data-stream-name="{{ stream }}"></video-stream>{% endif %}
 {% if has_mic %}<button type="button" class="cam-spk" aria-label="Sound"><svg class="spk-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg><svg class="spk-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.6 3 2.7-2.7-1.4-1.4-2.7 2.7-2.7-2.7-1.4 1.4 2.7 2.7-2.7 2.7 1.4 1.4 2.7-2.7 2.7 2.7 1.4-1.4z"/></svg></button>{% endif %}
 {% if talk_stream %}<div class="cam-talk-ring"></div>
 <div class="cam-talk-pill"><span class="talk-bars"><span></span><span></span><span></span><span></span><span></span></span><span class="talk-label">Talking</span><span class="talk-timer">0:00</span></div>
@@ -74,10 +77,19 @@ repainting animations stall WebRTC video decode. See README "Display performance
     const bridge = window.BDHDisplay;
     const card = document.querySelector('.cam-card');
     card._soundOn = !!card.dataset.hasMic;
+    // The sound plays from its own player (.cam-audio) on its own peer
+    // connection, so the browser doesn't hold the first video frames back to
+    // line them up with the echo canceller's buffered audio (issue #98).
+    // ?av=joint keeps sound and picture on one connection, for comparison.
+    if (new URLSearchParams(location.search).get('av') === 'joint') card.querySelector('.cam-audio')?.remove();
     if (bridge && typeof bridge.talkStart === 'function' && card.dataset.talkStream) card.classList.add('can-talk');
     function applyAudio() {
-        const v = card.querySelector('video-stream.cam-main')?.video;
-        if (v) v.muted = !card._soundOn;
+        const main = card.querySelector('video-stream.cam-main')?.video;
+        const sound = card.querySelector('video-stream.cam-audio');
+        if (sound) {
+            if (main) main.muted = true;
+            if (sound.video) sound.video.muted = !card._soundOn;
+        } else if (main) main.muted = !card._soundOn;
         const btn = card.querySelector('.cam-spk');
         if (!btn) return;
         btn.classList.toggle('on', card._soundOn);
@@ -133,7 +145,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
         T.nav = {req: Math.round(navEntry.requestStart), resp: Math.round(navEntry.responseStart)};
         T.t.html = Math.round(navEntry.responseEnd);
     }
-    let timingPc = null, timingPoll = 0, timingSent = false;
+    let timingPc = null, audioPc = null, timingPoll = 0, audioPoll = 0, timingSent = false;
     const STAT_KEYS = ['kind', 'bytesReceived', 'packetsReceived', 'packetsLost', 'framesReceived', 'framesDecoded',
         'keyFramesDecoded', 'framesDropped', 'frameWidth', 'frameHeight', 'framesPerSecond', 'pliCount', 'firCount',
         'nackCount', 'jitterBufferDelay', 'jitterBufferEmittedCount', 'totalDecodeTime', 'decoderImplementation'];
@@ -143,6 +155,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
         if (timingSent) return;
         timingSent = true;
         clearInterval(timingPoll);
+        clearInterval(audioPoll);
         T.why = why;
         const post = () => {
             T.sent = Math.round(performance.now());
@@ -151,9 +164,10 @@ repainting animations stall WebRTC video decode. See README "Display performance
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
             }).catch(() => {});
         };
-        if (!timingPc || timingPc.connectionState === 'closed') { post(); return; }
-        timingPc.getStats().then(stats => {
-            T.stats = [];
+        const live = pc => pc && pc.connectionState !== 'closed';
+        if (!live(timingPc) && !live(audioPc)) { post(); return; }
+        T.stats = [];
+        const main = !live(timingPc) ? Promise.resolve() : timingPc.getStats().then(stats => {
             stats.forEach(s => {
                 if (s.type === 'inbound-rtp') T.stats.push(pick(s, STAT_KEYS));
                 if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {
@@ -161,7 +175,11 @@ repainting animations stall WebRTC video decode. See README "Display performance
                     T.pair = {rtt: s.currentRoundTripTime, local: side(s.localCandidateId), remote: side(s.remoteCandidateId)};
                 }
             });
-        }).catch(e => { T.statsErr = String(e); }).finally(post);
+        });
+        const sound = !live(audioPc) ? Promise.resolve() : audioPc.getStats().then(stats => stats.forEach(s => {
+            if (s.type === 'inbound-rtp') T.stats.push({...pick(s, STAT_KEYS), pc: 'audio'});
+        }));
+        Promise.all([main, sound]).catch(e => { T.statsErr = String(e); }).finally(post);
     }
     window.addEventListener('pagehide', () => sendTiming('closed'));
     setTimeout(() => sendTiming('timeout'), 25000);
@@ -289,19 +307,20 @@ repainting animations stall WebRTC video decode. See README "Display performance
         el.mode = mode;
         T.mode = mode;
         instrument(el);
+        const split = !!document.querySelector('video-stream.cam-audio');
+        T.av = split ? 'split' : 'joint';
+        if (split) el.media = 'video';
         el.src = `${watchUrl}?src=${encodeURIComponent(el.dataset.streamName)}`;
         const v = el.video;
         let live = false;
         let lastTime = -1;
         let lastProgress = Date.now();
         if (v) {
-            v.muted = !card._soundOn;
+            v.muted = split || !card._soundOn;
             v.controls = false;
             // A browser that blocks autoplay with sound mutes the player;
             // show that rather than a speaker that claims to be on.
-            v.addEventListener('volumechange', () => {
-                if (v.muted && card._soundOn && el.isConnected) { card._soundOn = false; window.bdhPopupAudio(); }
-            });
+            if (!split) watchAutoplayMute(el);
             v.playsInline = true;
             v.addEventListener('playing', () => { mark('playing'); live = true; restarts = 0; document.body.dataset.state = 'live'; waitFrame(el); });
             v.addEventListener('timeupdate', () => { if (!v.paused) waitFrame(el); });
@@ -387,11 +406,52 @@ repainting animations stall WebRTC video decode. See README "Display performance
         teardown(low);
     }
 
+    function watchAutoplayMute(el) {
+        const v = el.video;
+        v.addEventListener('volumechange', () => {
+            if (v.muted && card._soundOn && el.isConnected) { card._soundOn = false; window.bdhPopupAudio(); }
+        });
+    }
+
+    // Sound on its own WebRTC connection to the same stream. go2rtc
+    // reconnects it by itself if the peer connection fails.
+    function startAudio(el) {
+        el.background = true;
+        el.mode = 'webrtc';
+        el.media = 'audio';
+        const proto = Object.getPrototypeOf(el);
+        el.onopen = function () {
+            const modes = proto.onopen.call(this);
+            const pc = this.pc;
+            if (pc) {
+                audioPc = pc;
+                clearInterval(audioPoll);
+                audioPoll = setInterval(() => {
+                    if (timingSent || pc.connectionState === 'closed') { clearInterval(audioPoll); return; }
+                    pc.getStats().then(stats => stats.forEach(s => {
+                        if (s.type === 'inbound-rtp' && s.bytesReceived > 0) mark('apkt');
+                    })).catch(() => {});
+                }, 100);
+            }
+            return modes;
+        };
+        el.src = `${watchUrl}?src=${encodeURIComponent(el.dataset.streamName)}`;
+        const v = el.video;
+        if (!v) return;
+        v.muted = !card._soundOn;
+        v.controls = false;
+        v.playsInline = true;
+        watchAutoplayMute(el);
+        v.addEventListener('playing', () => mark('aplay'), {once: true});
+    }
+
     const card = document.querySelector('.cam-card');
     const low = document.querySelector('video-stream.cam-low');
     if (low) startLow(low);
     const el = document.querySelector('video-stream.cam-main');
     start(el, el.dataset.mode);
+    const sound = document.querySelector('video-stream.cam-audio');
+    if (sound) startAudio(sound);
 </script>
 {% include "cameras/_listen_hold_script.html" %}
 </body>
