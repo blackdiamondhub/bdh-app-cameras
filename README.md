@@ -69,7 +69,7 @@ it on. Choose which ones show up in the app's Settings.
 - A pop-up is a hub alert that embeds `/cameras/popup/<camera_id>/`, a live-only page. Choose
   what pops up each camera on the Pop-ups settings page (below); set how long it stays open in
   Settings. Timing debug switches: `?av=split` plays the sound over its own WebRTC connection,
-  `?low=0` drops the low quality stand-in.
+  `?low=0` drops the low quality stand-in, `?udp=1` lets WebRTC use UDP.
 
 ## Pop-ups
 

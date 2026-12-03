@@ -80,10 +80,11 @@ repainting animations stall WebRTC video decode. See README "Display performance
     // Sound and picture share one peer connection. Debug switches for timing
     // A/Bs (issue #98): ?av=split plays the sound from its own player
     // (.cam-audio) on a second connection; ?low=0 drops the low quality
-    // stand-in.
+    // stand-in; ?udp=1 lets WebRTC use UDP whatever the transport setting.
     const debug = new URLSearchParams(location.search);
     if (debug.get('av') !== 'split') card.querySelector('.cam-audio')?.remove();
     if (debug.get('low') === '0') card.querySelector('.cam-low')?.remove();
+    if (debug.get('udp') === '1') card.querySelectorAll('video-stream[data-mode="webrtc/tcp"]').forEach(e => { e.dataset.mode = 'webrtc'; });
     if (bridge && typeof bridge.talkStart === 'function' && card.dataset.talkStream) card.classList.add('can-talk');
     function applyAudio() {
         const main = card.querySelector('video-stream.cam-main')?.video;
