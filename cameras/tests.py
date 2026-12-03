@@ -4040,18 +4040,19 @@ class EventTemplateTests(TestCase):
     @patch("cameras.views._cached_poster", return_value=None)
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
-    def test_popup_shows_low_quality_until_the_full_stream_has_frames(self, mock_cameras, _register, _poster):
-        # The full stream can be up to 5 s from its next keyframe (#98).
+    def test_popup_low_quality_stand_in_only_on_request(self, mock_cameras, _register, _poster):
+        # The stand-in slowed every pop-up and rarely showed first (#98).
         mock_cameras.return_value = self.CAMS
-        html = Client().get("/cameras/popup/cam1/").content.decode()
-        self.assertIn('<video-stream class="cam-low" data-stream-name="front_door_low"', html)
-        self.assertIn('<video-stream class="cam-main" data-stream-name="front_door"', html)
-        self.assertLess(html.index('class="cam-low"'), html.index('class="cam-main"'))
-        no_low = [{**self.CAMS[0], 'cameras': [{**self.CAMS[0]['cameras'][0], 'rtsp_url_low': ''}]}]
-        mock_cameras.return_value = no_low
         html = Client().get("/cameras/popup/cam1/").content.decode()
         self.assertNotIn('<video-stream class="cam-low"', html)
         self.assertIn('<video-stream class="cam-main" data-stream-name="front_door"', html)
+        html = Client().get("/cameras/popup/cam1/?low=1").content.decode()
+        self.assertIn('<video-stream class="cam-low" data-stream-name="front_door_low"', html)
+        self.assertLess(html.index('class="cam-low"'), html.index('class="cam-main"'))
+        no_low = [{**self.CAMS[0], 'cameras': [{**self.CAMS[0]['cameras'][0], 'rtsp_url_low': ''}]}]
+        mock_cameras.return_value = no_low
+        html = Client().get("/cameras/popup/cam1/?low=1").content.decode()
+        self.assertNotIn('<video-stream class="cam-low"', html)
 
     @patch("cameras.views._cached_poster", return_value=None)
     @patch("cameras.views._register_streams_with_go2rtc")

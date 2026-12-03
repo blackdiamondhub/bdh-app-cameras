@@ -619,9 +619,10 @@ def popup(request, camera_id):
     return render(request, 'cameras/popup.html', {
         'camera_id': camera_id,
         'stream': listen_stream_name(camera),
-        # Low quality shows first: its keyframes come every second, while the
-        # full stream can take up to 5 s to its next one (issue #98).
-        'low_stream': f"{camera['stream_name']}_low" if camera.get('rtsp_url_low') else '',
+        # The low quality stand-in rarely showed before the full stream and
+        # slowed every pop-up by ~200 ms (issue #98); ?low=1 brings it back.
+        'low_stream': (f"{camera['stream_name']}_low"
+                       if camera.get('rtsp_url_low') and request.GET.get('low') == '1' else ''),
         'name': camera['name'],
         'has_mic': camera.get('has_mic', False),
         'talk_stream': (talk_stream_name(camera['stream_name'])
