@@ -84,7 +84,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
     const debug = new URLSearchParams(location.search);
     if (debug.get('av') !== 'split') card.querySelector('.cam-audio')?.remove();
     if (debug.get('low') === '0') card.querySelector('.cam-low')?.remove();
-    if (debug.get('udp') === '1') card.querySelectorAll('video-stream[data-mode="webrtc/tcp"]').forEach(e => { e.dataset.mode = 'webrtc'; });
+    if (debug.get('udp') === '1') card.querySelectorAll('video-stream[data-mode]').forEach(e => { e.dataset.mode = e.dataset.mode.replace('/tcp', ''); });
     if (bridge && typeof bridge.talkStart === 'function' && card.dataset.talkStream) card.classList.add('can-talk');
     function applyAudio() {
         const main = card.querySelector('video-stream.cam-main')?.video;
