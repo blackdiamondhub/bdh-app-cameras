@@ -70,7 +70,8 @@ it on. Choose which ones show up in the app's Settings.
   what pops up each camera on the Pop-ups settings page (below); set how long it stays open in
   Settings. Timing debug switches: `?av=split` plays the sound over its own WebRTC connection,
   `?low=1` adds the low quality stand-in (off by default: it rarely showed first and slowed every
-  pop-up by ~200 ms), `?udp=1` lets WebRTC use UDP.
+  pop-up by ~200 ms), `?udp=1` lets WebRTC use UDP, `?aec=0` plays the camera's own stream
+  instead of the echo-cancelled one.
 
 ## Pop-ups
 

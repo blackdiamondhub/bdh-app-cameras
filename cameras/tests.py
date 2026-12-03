@@ -4054,6 +4054,17 @@ class EventTemplateTests(TestCase):
         html = Client().get("/cameras/popup/cam1/?low=1").content.decode()
         self.assertNotIn('<video-stream class="cam-low"', html)
 
+    @patch("cameras.views.listen_stream_name", return_value="front_door_aec")
+    @patch("cameras.views._cached_poster", return_value=None)
+    @patch("cameras.views._register_streams_with_go2rtc")
+    @patch("cameras.views.get_protect_cameras")
+    def test_popup_aec_0_plays_the_cameras_own_stream(self, mock_cameras, _register, _poster, _listen):
+        mock_cameras.return_value = self.CAMS
+        html = Client().get("/cameras/popup/cam1/").content.decode()
+        self.assertIn('class="cam-main" data-stream-name="front_door_aec"', html)
+        html = Client().get("/cameras/popup/cam1/?aec=0").content.decode()
+        self.assertIn('class="cam-main" data-stream-name="front_door"', html)
+
     @patch("cameras.views._cached_poster", return_value=None)
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
