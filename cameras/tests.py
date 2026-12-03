@@ -2957,28 +2957,27 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.driver.get(f'{self.live_server_url}/cameras/popup/door1/{query}')
         card = WebDriverWait(self.driver, 10).until(
             lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card'))
-        want = 1 if query else 2
+        want = 2 if 'av=split' in query else 1
         WebDriverWait(self.driver, 15).until(
             lambda d: len(d.execute_script("return __offers")) >= want)
         return card, sorted(self.driver.execute_script("return __offers"))
 
-    def test_popup_plays_sound_on_its_own_connection(self):
-        """Sound and picture come over separate peer connections, so the
-        browser can't hold the first video frames back to line them up with
-        the echo canceller's buffered audio (issue #98). The speaker button
-        mutes the sound player; the picture player stays silent."""
+    def test_popup_av_split_plays_sound_on_its_own_connection(self):
+        """?av=split (for A/B timing, issue #98) moves the sound to its own
+        peer connection. The speaker button mutes the sound player; the
+        picture player stays silent."""
         from selenium.webdriver.common.by import By
 
-        card, offers = self._popup_offers()
+        card, offers = self._popup_offers('?av=split')
         self.assertEqual(offers, ['audio', 'video'])
         muted = "return [...document.querySelectorAll('video-stream')].map(e => [e.className.split(' ')[0], e.video.muted])"
         self.assertEqual(dict(self.driver.execute_script(muted)), {'cam-main': True, 'cam-audio': False})
         card.find_element(By.CSS_SELECTOR, '.cam-spk').click()
         self.assertEqual(dict(self.driver.execute_script(muted)), {'cam-main': True, 'cam-audio': True})
 
-    def test_popup_av_joint_keeps_one_connection(self):
-        """?av=joint (for A/B timing) is the old single connection with both."""
-        _, offers = self._popup_offers('?av=joint')
+    def test_popup_sound_and_picture_share_one_connection(self):
+        """By default one connection carries both (splitting was slower)."""
+        _, offers = self._popup_offers()
         self.assertEqual(offers, ['audio,video'])
         self.assertEqual(self.driver.execute_script(
             "return document.querySelectorAll('video-stream.cam-audio').length"), 0)
