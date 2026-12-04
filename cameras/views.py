@@ -289,6 +289,9 @@ def _with_hero(streams):
 
 
 POSTER_W = 640
+# Pop-up first paint: 'blur' (default), 'none' (black); 'sharp' is the old
+# stale still, kept only for the A/B in issue #109.
+POPUP_POSTER_MODES = ('blur', 'none', 'sharp')
 
 
 def _inline_posters(streams):
@@ -305,15 +308,24 @@ def _inline_posters(streams):
                 stream['poster'] = 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
 
 
-def _cached_poster(camera_id):
+def _cached_poster(camera_id, blur=False):
     """The cached live still as a data URI, else None (and warm it for next time).
 
-    Never fetches inline: a doorbell pop-up mustn't wait on Protect.
+    Never fetches inline: a doorbell pop-up mustn't wait on Protect. With
+    ``blur`` it's the tiny blurred stand-in (:func:`frames.blurred`) made
+    from that still, never the still itself; None if it can't be made.
     """
     key = (camera_id, POSTER_W)
-    data = frames.live_peek(key)
+    if blur:
+        data = frames.live_derived(key, 'blur', frames.blurred)
+        cached = data is not None or frames.live_peek(key) is not None
+    else:
+        data = frames.live_peek(key)
+        cached = data is not None
     if data:
         return 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
+    if cached:
+        return None  # cached but the blur failed or is busy: black, no refetch
 
     def warm():
         try:
@@ -616,6 +628,13 @@ def popup(request, camera_id):
     if camera is None:
         raise Http404
     _register_streams_with_go2rtc(config.go2rtc_url(), [camera])
+    # The pop-up opens on a blurred stand-in, never a sharp stale still
+    # (issue #109). ?poster=none (black) and ?poster=sharp are for the A/B only.
+    poster_mode = request.GET.get('poster', 'blur')
+    if poster_mode not in POPUP_POSTER_MODES:
+        poster_mode = 'blur'
+    poster = (None if poster_mode == 'none'
+              else _cached_poster(camera_id, blur=poster_mode == 'blur'))
     return render(request, 'cameras/popup.html', {
         'camera_id': camera_id,
         # ?aec=0 (timing A/B, issue #98) plays the camera's own stream, no echo canceller.
@@ -630,7 +649,9 @@ def popup(request, camera_id):
         'talk_stream': (talk_stream_name(camera['stream_name'])
                         if camera.get('talkback') and policy.can_talk(request) else ''),
         # Inline only: guests without events can't use the snapshot view.
-        'poster': _cached_poster(camera_id),
+        'poster': poster,
+        # What the page actually shows first, for the timing report.
+        'poster_mode': poster_mode if poster else ('none' if poster_mode == 'none' else 'cold'),
         'watch_path': WATCH_PATH,
         'video_mode': config.video_mode(),
         'door_name': _door_names().get(camera_id, '') if policy.is_admin(request) else '',
@@ -893,7 +914,7 @@ def rtc_events(request):
 # player got the track, first frame presented, playing, poster hidden, and a
 # player restart if it had one.
 POPUP_STAGES = ('html', 'js', 'ws', 'offer', 'answer', 'ice', 'conn', 'vpkt', 'vkey', 'vdec', 'pcvideo',
-                'frame', 'playing', 'apkt', 'aplay', 'lowshown', 'shown', 'restart')
+                'frame', 'playing', 'apkt', 'aplay', 'lowshown', 'handoff', 'shown', 'restart')
 # A report this long after the last push belongs to an older pop-up.
 POPUP_PUSH_WINDOW = 120
 
@@ -927,12 +948,17 @@ def _popup_summary(data):
     are from that start, in the order they happened.
     """
     t = data.get('t')
+    perf = data.get('perf')
+    tags = ' '.join(f"{k}={data[k]}" for k in ('poster', 'trial') if isinstance(data.get(k), str))
+    tags = f"[{tags}] " if tags else ''
+    if isinstance(perf, dict):
+        return tags + 'perf ' + ' '.join(f"{k} {v}" for k, v in perf.items())
     if not isinstance(t, dict):
         return ''
     stages = sorted((t[k], k) for k in POPUP_STAGES
                     if isinstance(t.get(k), (int, float)) and not isinstance(t.get(k), bool))
     out = ' > '.join(f"{k} {round(v)}" for v, k in stages)
-    return f"push>nav {data['push_ms']} | {out}" if 'push_ms' in data else out
+    return tags + (f"push>nav {data['push_ms']} | {out}" if 'push_ms' in data else out)
 
 
 @require_POST
@@ -943,6 +969,9 @@ def popup_timing(request):
     ring or detection logs where its seconds went.
     """
     def enrich(data):
+        # This server's clock when the report arrived: with the page's
+        # ``sent`` it places the page on the clock a test harness pushed by.
+        data['recv'] = round(time.time(), 3)
         data = _with_push_times(data)
         data['summary'] = _popup_summary(data)
         return data
