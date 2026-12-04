@@ -3072,22 +3072,24 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertEqual(self._batch(log, 'frame:'), self._batch(log, 'removed'),
                          'poster goes in the same task the video shows')
         self.assertIsNone(self.driver.execute_script("return document.querySelector('img.poster')"))
-        # #112: CONNECTING until the first frame, LIVE with it, CONNECTING
-        # again while the stream reconnects, then LIVE on the new player's frame.
+        # #112: CONNECTING until the first frame, LIVE with it, RECONNECTING
+        # (never CONNECTING again) while the stream reconnects, then LIVE on
+        # the new player's frame.
         states = [e[0] for e in log['events'] if e[0].startswith('state:')]
         self.assertEqual(log['labelAtLoad'], 'CONNECTING')
         self.assertEqual(states[0], 'state:live:LIVE', log['events'])
         self.assertEqual(self._batch(log, 'state:live'), self._batch(log, 'frame:'),
                          'LIVE comes with the first frame, not before')
-        self.assertIn('state:connecting:CONNECTING', states)
+        self.assertIn('state:reconnecting:RECONNECTING', states)
+        self.assertNotIn('state:connecting:CONNECTING', states)
         self.assertEqual(states[-1], 'state:live:LIVE', log['events'])
         # The reconnect: the player that showed video is replaced, the label
-        # goes back to CONNECTING, and LIVE returns with the new player's frame.
+        # says RECONNECTING, and LIVE returns with the new player's frame.
         ev = log['events']
         first = self._batch(log, 'frame:')
         swap = next(e[1] for e in ev if e[1] > first and e[0] == 'replaced:cam-main')
         upto = [e[0] for e in ev if e[1] <= swap and e[0].startswith('state:')]
-        self.assertEqual(upto[-1], 'state:connecting:CONNECTING', ev)
+        self.assertEqual(upto[-1], 'state:reconnecting:RECONNECTING', ev)
         after = [e for e in ev if e[1] > swap]
         back = next(e for e in after if e[0].startswith('state:'))
         frame = next(e for e in after if e[0].startswith('frame:'))
@@ -3106,6 +3108,27 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     def test_popup_poster_handoff_without_frame_callbacks(self):
         """Same on a browser without requestVideoFrameCallback."""
         self._assert_handoff(self._popup_poster_handoff(no_rvfc=True))
+
+    def test_popup_label_is_readable_on_the_wall_display(self):
+        """#112: 20 px label on wide screens (speaker moved clear of it),
+        12 px on phones; the dot is a drawn circle in the state's colour."""
+        size = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, size['width'], size['height'])
+        self._popup_poster_open(stream_name='p112_absent')  # never goes live
+        style = """const s = getComputedStyle(document.querySelector('.state'));
+            const d = getComputedStyle(document.querySelector('.state'), '::before');
+            const b = document.querySelector('.state').getBoundingClientRect();
+            const k = document.querySelector('.cam-spk').getBoundingClientRect();
+            return [s.fontSize, d.content, d.backgroundColor, Math.round(k.top - b.bottom),
+                    Math.round(k.height), document.querySelector('.state').textContent];"""
+        self.driver.set_window_size(1920, 1080)
+        font, dot, colour, gap, spk, text = self.driver.execute_script(style)
+        self.assertEqual((font, dot, text), ('20px', '""', 'CONNECTING'))
+        self.assertEqual(colour, 'rgb(138, 151, 168)')
+        self.assertGreaterEqual(gap, 8)
+        self.assertEqual(spk, 56)
+        self.driver.set_window_size(390, 844)
+        self.assertEqual(self.driver.execute_script(style)[0], '12px')
 
     def _needs_webrtc_h264(self):
         # Chromium builds without proprietary codecs fall back to MSE (CI's
