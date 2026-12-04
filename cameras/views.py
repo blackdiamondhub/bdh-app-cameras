@@ -19,9 +19,10 @@ from django.shortcuts import render
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.clickjacking import xframe_options_sameorigin
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from . import access_api, clips, config, events, frames, policy, popups
+from . import access_api, clips, config, events, frames, policy, popups, trial
 from .models import ProtectEvent
 from .protect_api import (
     get_protect_cameras, ptz_goto_preset, refresh_talkback, talk_stream_name, talkback_source,
@@ -289,20 +290,72 @@ def _with_hero(streams):
 
 
 POSTER_W = 640
+# Cameras page blur (issue #118): at most this many tiles convert inline, and
+# conversions stop once this much time has gone (the rest load the fallback).
+INLINE_MAX_TILES = 12
+INLINE_BUDGET_S = 0.020
 
 
-def _inline_posters(streams):
+def _data_uri(data):
+    return 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
+
+
+def _in_window(fetched_wall, window):
+    """May a still fetched at ``fetched_wall`` be shown to a viewer limited to ``window``?
+
+    A guest limited to "since X" mustn't see a still from before X, even live.
+    A still whose fetch time is unknown is denied when there's a window.
+    """
+    if window is None:
+        return True
+    return fetched_wall is not None and fetched_wall >= window.timestamp()
+
+
+def _inline_posters(streams, request, arm='blur'):
     """Embed cached posters so they paint with the page.
 
     A separate request for each still lands a few hundred ms after the
     page, often after the stream's first frame is due, and the card is
-    black until then. Uncached stills fall back to the snapshot URL.
+    black until then.
+
+    ``blur`` (the default, issue #118): a tiny blurred copy of the cached
+    live still (like the pop-up's, #109), never the still itself. Tiles
+    without one load ``?live=blur`` after the page; none that would show a
+    guest a still from before their window. ``sharp`` is b18's poster (the
+    640 px still, for the A/B only); ``none`` has no posters.
     """
+    if arm == 'none':
+        return
+    if arm == 'sharp':
+        for stream in streams:
+            if stream.get('camera_id'):
+                data = frames.live_peek((stream['camera_id'], POSTER_W))
+                if data:
+                    stream['poster'] = _data_uri(data)
+        return
+    window = None if policy.is_admin(request) else policy.event_window(request)
+    start = time.monotonic()
+    converted = 0
     for stream in streams:
-        if stream.get('camera_id'):
-            data = frames.live_peek((stream['camera_id'], POSTER_W))
-            if data:
-                stream['poster'] = 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
+        if not stream.get('camera_id'):
+            continue
+        stream['poster_kind'] = 'fallback'
+        if converted >= INLINE_MAX_TILES or time.monotonic() - start > INLINE_BUDGET_S:
+            continue
+        key = (stream['camera_id'], POSTER_W)
+        meta = frames.live_peek_meta(key)
+        if meta is None:
+            continue  # the ?live=blur fallback fetches it (once, however many ask)
+        if not _in_window(meta[1], window):
+            stream['poster_kind'] = 'none'
+            continue
+        converted += 1
+        data, status = frames.live_derive(key, 'blur', frames.blurred)
+        if data:
+            stream['poster'] = _data_uri(data)
+            stream['poster_kind'] = 'inline'
+        elif status == 'failed':
+            stream['poster_kind'] = 'none'  # the fallback would fail the same way
 
 
 def _cached_poster(camera_id):
@@ -316,7 +369,7 @@ def _cached_poster(camera_id):
     key = (camera_id, POSTER_W)
     data = frames.live_derived(key, 'blur', frames.blurred)
     if data:
-        return 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
+        return _data_uri(data)
     if frames.live_peek(key) is not None:
         return None  # cached but the blur failed or is busy: black, no refetch
     frames.live_warm(key, _fetch_live)  # one fetch per camera, however many ask
@@ -409,8 +462,22 @@ def camera_feed_view(request):
 
     show_events = policy.can_see_events(request)
     window = policy.event_window(request)
+    # A/B (#118, b20 only): a valid one-use load id picks the poster arm it
+    # was minted for; without one the page is the default (blur), and
+    # nothing in the URL can change that.
+    trial_id = request.GET.get('trial') or ''
+    arm = trial.consume_load(trial_id, {
+        'role': 'admin' if admin else 'guest',
+        'show_events': show_events,
+        'cache': frames.live_state(),
+    }) if trial_id else None
+    if arm is None:
+        trial_id = ''
+    else:
+        logger.info("A/B load %s: %s", trial.tag(trial_id), arm)
+    poster_arm = arm or 'blur'
     if show_events and sites:
-        _inline_posters(sites[active_site]['streams'])
+        _inline_posters(sites[active_site]['streams'], request, poster_arm)
 
     return render(request, 'cameras/camera_feeds.html', {
         'sites': sites,
@@ -418,6 +485,8 @@ def camera_feed_view(request):
         'watch_path': WATCH_PATH,
         'is_admin': admin,
         'show_events': show_events,
+        'poster_arm': poster_arm,
+        'trial_id': trial_id,
         # Earliest moment the events rail and scrubber may reach (ms), 0 for no limit.
         'events_from': int(window.timestamp() * 1000) if window else 0,
         'event_kinds': [(k, config.KIND_SHORT[k]) for k in config.enabled_event_kinds()],
@@ -515,6 +584,54 @@ def _fetch_live(key):
     return events.run(camera_id, lambda client: client.get_camera_snapshot(camera_id, width=width, dt=None))
 
 
+def _no_poster(why, status=204):
+    resp = HttpResponse(status=status)
+    resp['Cache-Control'] = 'no-store'
+    resp['X-Poster'] = why
+    return resp
+
+
+def _live_blur(request, camera_id):
+    """``?live=blur``: the Cameras page's cold fallback (issue #118).
+
+    Only ever the tiny blurred copy of the live still (frames.blurred), for
+    a camera the viewer sees and only with events access, like the inline
+    poster. Anything that can't give one is 204 (the tile stays dark until
+    its stream), never the still itself or a 500. Checks run before any
+    cache or Protect work.
+    """
+    if set(request.GET) != {'live'} or request.GET.get('live') != 'blur':
+        resp = JsonResponse({'error': 'live=blur takes no other parameters'}, status=400)
+        resp['Cache-Control'] = 'no-store'
+        return resp
+    known = {cam.get('camera_id') for site in get_protect_cameras() for cam in site.get('cameras', [])}
+    if camera_id not in known or not policy.can_view(request, camera_id, get_protect_cameras):
+        return _no_poster('unknown', 404)
+    if not policy.can_see_events(request) or \
+            not policy.can_see_moment(request, camera_id, timezone.now(), get_protect_cameras):
+        return _no_poster('forbidden', 403)
+    window = None if policy.is_admin(request) else policy.event_window(request)
+    key = (camera_id, POSTER_W)
+    meta = frames.live_peek_meta(key)
+    if meta is None:
+        try:
+            frames.live_fetch(key, _fetch_live, wait=frames.LIVE_WAIT)
+        except frames.Busy:
+            return _no_poster('busy')
+        meta = frames.live_peek_meta(key)
+        if meta is None:
+            return _no_poster('missing')
+    if not _in_window(meta[1], window):
+        return _no_poster('window')
+    data, status = frames.live_derive(key, 'blur', frames.blurred, wait=0.5)
+    if not data:
+        return _no_poster(status)
+    resp = HttpResponse(data, content_type='image/jpeg')
+    resp['Cache-Control'] = 'no-store'
+    resp['X-Poster'] = 'ok'
+    return resp
+
+
 @require_GET
 def snapshot(request, camera_id):
     """A still from the recording at ``ts`` (or now).
@@ -522,6 +639,8 @@ def snapshot(request, camera_id):
     Guests only get these with events on (they're the rail's and scrubber's
     stills), for cameras they see and inside their window.
     """
+    if 'live' in request.GET:
+        return _live_blur(request, camera_id)
     dt = _parse_ts(request.GET.get('ts'))
     if not policy.can_see_events(request) or not policy.can_view(request, camera_id, get_protect_cameras):
         return _forbidden()
@@ -550,6 +669,8 @@ def snapshot(request, camera_id):
                 camera_id,
                 lambda client: client.get_camera_snapshot(camera_id, width=fetch_w, dt=dt),
             )
+    except frames.Busy:
+        return _unavailable()
     except events.WorkerUnavailable:
         return _unavailable()
     except Exception as err:
@@ -596,6 +717,58 @@ def clip(request, camera_id):
     if path is None:
         raise Http404
     return clips.response(request, path, 'private, max-age=3600')
+
+
+@csrf_exempt
+@require_POST
+def trial_control(request, op):
+    """The A/B harness's cache operations (#118, b20 only).
+
+    Only with the harness's control token in its header (minted by
+    ``manage.py cameras_trial mint-control``); 404 otherwise, as if absent.
+    """
+    if op not in ('state', 'reset', 'prime', 'clear') or not trial.check_control(request):
+        raise Http404
+    if op == 'reset':
+        frames.live_reset_derived()
+    elif op == 'clear':
+        frames.live_clear()
+    elif op == 'prime':
+        primed = {}
+        for site in get_protect_cameras():
+            for cam in site.get('cameras', []):
+                cid = cam.get('camera_id')
+                if not cid:
+                    continue
+                try:
+                    primed[cid] = bool(frames.live_refresh((cid, POSTER_W), _fetch_live, wait=10))
+                except frames.Busy:
+                    primed[cid] = False
+        return JsonResponse({'primed': primed, 'state': frames.live_state()})
+    return JsonResponse(frames.live_state())
+
+
+@require_POST
+def trial_report(request):
+    """One A/B load's report (#118, b20 only): once per load id, within 60 s of its load."""
+    if len(request.body) > trial.MAX_REPORT_BYTES:
+        return JsonResponse({'error': 'too big'}, status=400)
+    try:
+        raw = json.loads(request.body)
+    except ValueError:
+        return JsonResponse({'error': 'bad json'}, status=400)
+    report = trial.clean_report(raw)
+    if report is None:
+        return JsonResponse({'error': 'bad report'}, status=400)
+    token = raw.get('trial')
+    got = trial.consume_report(token) if isinstance(token, str) else None
+    if got is None:
+        raise Http404
+    arm, info = got
+    trial.append_report({'tag': trial.tag(token), 'arm': arm, 'at': round(time.time(), 3),
+                         'load': info, **report})
+    logger.info("A/B report %s: %s, %d tiles", trial.tag(token), arm, len(report['tiles']))
+    return JsonResponse({'ok': True})
 
 
 @xframe_options_sameorigin

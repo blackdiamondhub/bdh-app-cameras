@@ -15,6 +15,9 @@ urlpatterns = [
     path('snapshot/<str:camera_id>/', views.snapshot, name='camera_snapshot'),
     path('clip/<str:camera_id>/', views.clip, name='camera_clip'),
     path('popup/<str:camera_id>/', views.popup, name='camera_popup'),
+    # A/B only (#118, b20); b21 removes these.
+    path('trial/control/<str:op>/', views.trial_control, name='camera_trial_control'),
+    path('trial/report/', views.trial_report, name='camera_trial_report'),
     path('settings/', views.main_settings, name='cameras_settings'),
     path('settings/popups/', views.popup_settings, name='cameras_popups'),
     path('settings/guests/', views.guests_settings, name='cameras_guests'),

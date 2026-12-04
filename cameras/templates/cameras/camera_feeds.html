@@ -105,6 +105,13 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         object-fit: cover; pointer-events: none;
     }
     .cam-card:fullscreen .cam-poster { object-fit: contain; }
+    /* Hidden from a tile's first live frame (tilePoster), so nothing is
+       composited under live video; back when no player shows a frame. */
+    .cam-card.poster-off .cam-poster { display: none; }
+    .cam-poster:not([src]) { visibility: hidden; }
+    /* A blur fetched after the page fades in (opacity only). */
+    .cam-poster.cold { opacity: 0; transition: opacity 150ms linear; }
+    .cam-poster.cold.in { opacity: 1; }
     /* Hidden until it has presented real frames (see waitFrame), so a
        starting stream never flashes black over the poster. */
     .cam-card video-stream:not(.has-frame) video { opacity: 0; }
@@ -577,10 +584,19 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 <div class="camera-grid site-panel{% if forloop.counter0 == active_site %} active{% endif %}{% if site.hero %} has-hero{% else %} n{{ site.streams|length }}{% endif %}" data-site="{{ forloop.counter0 }}">
     {% for stream in site.streams %}
     <div class="cam-card{% if site.hero and forloop.first %} hero{% endif %}" data-state="connecting" data-camera-id="{{ stream.camera_id }}" data-name="{{ stream.display_name }}"{% if stream.has_mic %} data-has-mic="true"{% endif %}{% if stream.has_speaker %} data-has-speaker="true"{% endif %}{% if stream.talk_stream %} data-talk-stream="{{ stream.talk_stream }}"{% endif %}>
-            {% if show_events and stream.camera_id %}
-            {% comment %}Cached stills are inlined (see _inline_posters) so they paint with the page;
-               the others' stills load eagerly too, so switching site never shows black.{% endcomment %}
-            <img class="cam-poster" alt="" src="{% if stream.poster %}{{ stream.poster }}{% else %}{% url 'camera_snapshot' stream.camera_id %}?w=640{% endif %}">
+            {% if show_events and stream.camera_id and poster_arm != 'none' %}
+            {% if poster_arm == 'sharp' %}
+            {% comment %}A/B only (#118): b18's poster, the sharp 640 px still.{% endcomment %}
+            <img class="cam-poster" alt="" data-kind="{% if stream.poster %}inline{% else %}fallback{% endif %}" src="{% if stream.poster %}{{ stream.poster }}{% else %}{% url 'camera_snapshot' stream.camera_id %}?w=640{% endif %}">
+            {% elif stream.poster %}
+            {% comment %}A tiny blurred copy of the cached still, inlined so it paints with the
+               page (see _inline_posters); never the sharp still (issue #118).{% endcomment %}
+            <img class="cam-poster" alt="" data-kind="inline" src="{{ stream.poster }}">
+            {% else %}
+            {% comment %}Not cached (or another tab): the blur loads after the page and
+               fades in, unless the stream got there first (see tilePoster).{% endcomment %}
+            <img class="cam-poster cold" alt="" data-kind="{{ stream.poster_kind|default:'fallback' }}"{% if stream.poster_kind != 'none' %} data-src="{% url 'camera_snapshot' stream.camera_id %}?live=blur"{% endif %}>
+            {% endif %}
             {% endif %}
         <video-stream
             data-stream-name="{{ stream.name }}"
@@ -751,6 +767,268 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         // to prevent the video error handler from closing new WebSockets.
     }
 
+    // ---- Poster per tile (issue #118) ------------------------------------
+    // The still under a tile is a tiny blurred image, never a sharp stale
+    // frame: inline (server blur of the cached still), the ?live=blur
+    // fallback when it wasn't cached, or a blur of the last frame the viewer
+    // saw (made here, no request). It's hidden (display:none) from the
+    // first usable frame of any of the tile's players, so nothing is
+    // composited under live video, and back as soon as none shows a frame.
+    // POSTER_ARM 'sharp' (A/B only) is b18's still; 'none' has no posters.
+    const POSTER_ARM = '{{ poster_arm|escapejs }}';
+    const BLUR_POSTERS = POSTER_ARM === 'blur';
+
+    // Every source attempt of a player (start, transport swap, emptied,
+    // stop) gets a fresh token; callbacks registered under an older one do
+    // nothing.
+    function newAttempt(el) {
+        el._att = {};
+        el._frameWait = false;
+        el._frameCbs = [];
+        unshown(el);
+    }
+    const current = (el, att) => !!att && el._att === att && el.isConnected;
+
+    function tileOf(card) {
+        return card._tile || (card._tile = {
+            displayed: new Set(), lastShown: null, everDisplayed: false, capSeq: 0, url: null,
+        });
+    }
+    window.__camTile = card => card._tile;
+    function syncPoster(card) {
+        if (POSTER_ARM === 'sharp') return;  // b18: the still stays under the video
+        card.classList.toggle('poster-off', tileOf(card).displayed.size > 0);
+    }
+    // el's current attempt shows a usable frame (a pending high-res player
+    // counts once it's revealed).
+    function shown(el) {
+        const card = el.closest('.cam-card');
+        if (!card) return;
+        if (el.classList.contains('cam-hi') && !card.classList.contains('hi-live')) return;
+        const t = tileOf(card);
+        t.displayed.add(el);
+        t.lastShown = el;
+        t.everDisplayed = true;
+        syncPoster(card);
+        if (window.__camTrialShown) window.__camTrialShown(card);
+        prefetchWhenLive();
+    }
+    function unshown(el) {
+        const card = el.closest && el.closest('.cam-card');
+        if (!card || !card._tile) return;
+        card._tile.displayed.delete(el);
+        syncPoster(card);
+    }
+
+    function posterImg(card, create) {
+        let img = card.querySelector('.cam-poster');
+        if (!img && create) {
+            img = document.createElement('img');
+            img.className = 'cam-poster';
+            img.alt = '';
+            card.querySelector('video-stream')?.before(img);
+        }
+        return img;
+    }
+    function commitPoster(card, img, url, fade) {
+        const t = tileOf(card);
+        const old = t.url;
+        img.removeAttribute('data-src');
+        if (!fade) img.classList.remove('cold', 'in');
+        img.src = url;
+        t.url = url;
+        if (old && old !== url) URL.revokeObjectURL(old);
+        if (fade) requestAnimationFrame(() => requestAnimationFrame(() => img.classList.add('in')));
+    }
+
+    // Blur in script, not ctx.filter (#118 UX): the frame drawn 16 px wide,
+    // stretched to 32 px, then two box-blur passes. Matches frames.blurred.
+    const BLUR_W = 32, BLUR_SRC_W = 16, BLUR_R = 1;
+    function boxBlur(d, w, h, r) {
+        const tmp = new Float32Array(d.length);
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
+            let s = 0, n = 0;
+            for (let k = -r; k <= r; k++) {
+                const xx = Math.min(w - 1, Math.max(0, x + k));
+                s += d[(y * w + xx) * 4 + c]; n++;
+            }
+            tmp[(y * w + x) * 4 + c] = s / n;
+        }
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
+            let s = 0, n = 0;
+            for (let k = -r; k <= r; k++) {
+                const yy = Math.min(h - 1, Math.max(0, y + k));
+                s += tmp[(yy * w + x) * 4 + c]; n++;
+            }
+            d[(y * w + x) * 4 + c] = Math.round(s / n);
+        }
+    }
+    function blurFrame(src, sw, sh) {
+        const h8 = Math.max(1, Math.round(sh * BLUR_SRC_W / sw));
+        const h = Math.max(1, Math.round(sh * BLUR_W / sw));
+        const a = document.createElement('canvas');
+        a.width = BLUR_SRC_W; a.height = h8;
+        const ac = a.getContext('2d');
+        ac.imageSmoothingEnabled = true; ac.imageSmoothingQuality = 'high';
+        ac.drawImage(src, 0, 0, a.width, a.height);
+        const c = document.createElement('canvas');
+        c.width = BLUR_W; c.height = h;
+        const cc = c.getContext('2d');
+        cc.imageSmoothingEnabled = true; cc.imageSmoothingQuality = 'high';
+        cc.drawImage(a, 0, 0, c.width, c.height);
+        const px = cc.getImageData(0, 0, c.width, c.height);
+        boxBlur(px.data, c.width, c.height, BLUR_R);
+        boxBlur(px.data, c.width, c.height, BLUR_R);
+        cc.putImageData(px, 0, 0);
+        return c;
+    }
+    window.__camBlurFrame = blurFrame;
+
+    // The fallback for a tile with no inline blur: fetched (not an <img src>,
+    // the response is no-store), decoded, then faded in, unless any of the
+    // tile's players has shown a frame by then. It never shows after live
+    // video, even on a later reconnect (that gets the capture).
+    function loadFallback(img) {
+        const card = img.closest('.cam-card');
+        const src = img.dataset.src;
+        if (!card || !src) return Promise.resolve();
+        img.removeAttribute('data-src');
+        const t = tileOf(card);
+        return fetch(src, { credentials: 'same-origin', cache: 'no-store' }).then(r => {
+            if (r.status !== 200) {
+                img.dataset.kind = r.headers.get('X-Poster') === 'busy' ? 'busy' : 'failed';
+                return null;
+            }
+            return r.blob();
+        }).then(blob => {
+            if (!blob) return;
+            const url = URL.createObjectURL(blob);
+            const pre = new Image();
+            pre.src = url;
+            return pre.decode().then(() => {
+                if (t.everDisplayed || t.url || !card.isConnected) { URL.revokeObjectURL(url); return; }
+                t.posterMs = performance.now();
+                commitPoster(card, img, url, true);
+            }, () => URL.revokeObjectURL(url));
+        }).catch(() => { img.dataset.kind = 'failed'; });
+    }
+    function loadFallbacks(panel) {
+        if (!panel) return;
+        panel.querySelectorAll('.cam-poster[data-src]').forEach(loadFallback);
+    }
+    // Other tabs' fallbacks load one at a time once every tile in the open
+    // tab is live, so a first visit there paints its blur at once.
+    let prefetched = false;
+    function prefetchWhenLive() {
+        if (prefetched || !BLUR_POSTERS) return;
+        const active = document.querySelector('.site-panel.active');
+        const cards = active ? [...active.querySelectorAll('.cam-card')].filter(c => c.querySelector('video-stream')) : [];
+        if (!cards.every(c => c._tile && c._tile.everDisplayed)) return;
+        prefetched = true;
+        const idle = window.requestIdleCallback || (cb => setTimeout(cb, 200));
+        const rest = [...document.querySelectorAll('.site-panel:not(.active) .cam-poster[data-src]')];
+        const next = () => {
+            const img = rest.shift();
+            if (img) idle(() => loadFallback(img).then(next));
+        };
+        next();
+    }
+    if (BLUR_POSTERS) loadFallbacks(document.querySelector('.site-panel.active'));
+
+    // A/B reporter (#118, b20 only): only with a valid one-use load id.
+    // Per tile: first frame (ms since navigation), then dropped/total frames
+    // over the 10 s from that frame, summed across player swaps. Sent once
+    // every tile has its full window or passed the 20 s first-frame cutoff
+    // without a frame; at the latest at 31 s, marked incomplete.
+    const TRIAL_ID = '{{ trial_id|escapejs }}';
+    if (TRIAL_ID) (() => {
+        const FIRST_CUTOFF = 20000, WINDOW = 10000, HARD = 31000;
+        const recs = new Map();
+        const panel = document.querySelector('.site-panel.active');
+        (panel ? [...panel.querySelectorAll('.cam-card')] : []).forEach(card => {
+            if (!card.querySelector('video-stream')) return;
+            const img = card.querySelector('.cam-poster');
+            const rec = { card, cam: card.dataset.cameraId || card.dataset.name || '', first: null,
+                          win: 0, dropped: 0, total: 0, prev: new Map(),
+                          img, posterMs: null };
+            if (img) {
+                const mark = () => { if (rec.posterMs == null && img.naturalWidth) rec.posterMs = performance.now(); };
+                if (img.complete) mark();
+                img.addEventListener('load', mark);
+            }
+            recs.set(card, rec);
+        });
+        const quality = v => v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+        const sample = (rec, base) => {
+            rec.card.querySelectorAll('video-stream video').forEach(v => {
+                const q = quality(v);
+                if (!q) return;
+                const p = rec.prev.get(v);
+                if (!base && p) {
+                    // A counter that went down was reset by a new source.
+                    const from = q.totalVideoFrames < p.t ? { t: 0, d: 0 } : p;
+                    rec.total += q.totalVideoFrames - from.t;
+                    rec.dropped += Math.max(0, q.droppedVideoFrames - from.d);
+                } else if (!base && !p) {
+                    rec.total += q.totalVideoFrames;
+                    rec.dropped += q.droppedVideoFrames;
+                }
+                rec.prev.set(v, { t: q.totalVideoFrames, d: q.droppedVideoFrames });
+            });
+        };
+        window.__camTrialShown = card => {
+            const rec = recs.get(card);
+            if (!rec || rec.first != null) return;
+            rec.first = performance.now();
+            rec.posterW = (card.querySelector('.cam-poster') || {}).naturalWidth || 0;
+            sample(rec, true);  // the window starts here
+        };
+        let sent = false;
+        const send = reason => {
+            if (sent) return;
+            sent = true;
+            clearInterval(tid);
+            const nav = performance.getEntriesByType('navigation')[0] || {};
+            const tiles = [...recs.values()].map(r => {
+                const p = tileOf(r.card).lastShown;
+                return {
+                    cam: r.cam,
+                    first_ms: r.first, window_ms: r.first == null ? 0 : Math.min(r.win, WINDOW),
+                    dropped: r.dropped, total: r.total, complete: r.first != null && r.win >= WINDOW,
+                    transport: !p ? '' : (p.pc ? 'webrtc' : 'mse'),
+                    poster: r.img ? (r.img.dataset.kind || 'inline') : 'none',
+                    poster_ms: r.posterMs, poster_w: r.posterW || 0,
+                };
+            });
+            const firsts = tiles.map(t => t.first_ms);
+            fetch('{% url "camera_trial_report" %}', {
+                method: 'POST', keepalive: true,
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+                body: JSON.stringify({
+                    trial: TRIAL_ID, reason, framed: window.top !== window,
+                    ttfb_ms: nav.responseStart, html_bytes: nav.decodedBodySize,
+                    all_live_ms: firsts.every(f => f != null) ? Math.max(...firsts) : null,
+                    sent_ms: performance.now(), tiles,
+                }),
+            }).catch(() => {});
+            window.__camTrialSent = reason;
+        };
+        const tid = setInterval(() => {
+            const now = performance.now();
+            let done = true;
+            recs.forEach(r => {
+                if (r.first == null) { if (now < FIRST_CUTOFF) done = false; return; }
+                if (r.win >= WINDOW) return;
+                sample(r, false);
+                r.win = now - r.first;
+                if (r.win < WINDOW) done = false;
+            });
+            if (done) send('complete');
+            else if (now >= HARD) send('deadline');
+        }, 250);
+        window.addEventListener('pagehide', () => send('pagehide'));
+    })();
+
     // Reflect playback state on the card (LIVE / CONNECTING / RECONNECTING)
     // and hide go2rtc's native video controls.
     function watchState(el) {
@@ -783,9 +1061,16 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             else if (!el.classList.contains('has-frame')) waitFrame(el);
         });
         v.addEventListener('waiting', () => set('connecting'));
-        // A new source has no frame yet: hide the element until it does.
+        // A new source has no frame yet: hide the element until it does, and
+        // ignore frame callbacks from the old one.
         // ('emptied' isn't a stall signal below: it fires on every source swap.)
-        v.addEventListener('emptied', () => el.classList.remove('has-frame'));
+        v.addEventListener('emptied', () => {
+            el.classList.remove('has-frame');
+            newAttempt(el);
+        });
+        // Without requestVideoFrameCallback, a frame counts once playback
+        // moves past where loadeddata found it (see waitFrame).
+        v.addEventListener('loadeddata', () => { if (el._att) el._att.ld = v.currentTime; });
         ['stalled', 'error'].forEach(evt =>
             v.addEventListener(evt, () => {
                 if (el.dataset.active) set('reconnecting');
@@ -832,28 +1117,33 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 
     // Calls cb once the stream has presented real frames and marks it
     // .has-frame (CSS keeps it invisible until then).  A WebRTC track's first
-    // presented frame can be blank, so wait for the second.
+    // presented frame can be blank, so wait for the second.  Only for the
+    // player's current source attempt (see newAttempt).
     function waitFrame(el, cb) {
         const v = el.video;
         if (!v) return;
         if (el.classList.contains('has-frame')) { if (cb) cb(); return; }
         if (cb) (el._frameCbs = el._frameCbs || []).push(cb);
         if (el._frameWait) return;
+        const att = el._att;
         const done = () => {
             el._frameWait = false;
+            if (!current(el, att)) return;
             el.classList.add('has-frame');
+            shown(el);
             const cbs = el._frameCbs || [];
             el._frameCbs = [];
             cbs.forEach(f => f());
         };
         if (!v.requestVideoFrameCallback) {
-            if (v.videoWidth) done();
+            // loadeddata, then playback past that point, with a size.
+            if (att && att.ld != null && v.currentTime > att.ld && v.videoWidth) done();
             return;
         }
         el._frameWait = true;
         let seen = 0;
         const check = () => {
-            if (!el._frameWait) return;
+            if (!el._frameWait || !current(el, att)) return;
             if (++seen >= 2 && v.videoWidth) done();
             else v.requestVideoFrameCallback(check);
         };
@@ -1179,6 +1469,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         clearInterval(el._fallbackPoll);
         const hi = el.classList.contains('cam-hi');
         el._live = false;
+        newAttempt(el);
         const url = `${WATCH_URL}?src=${encodeURIComponent(src)}`;
         const fallback = el.dataset.fallbackMode;
         el.background = true;
@@ -1218,6 +1509,10 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             // Next tick, so the old socket's close event can't clobber the new one
             setTimeout(() => {
                 if (!el.dataset.active) return;
+                // A new transport on the same element: its first frame is
+                // waited for afresh, and the old one's callbacks are void.
+                el.classList.remove('has-frame');
+                newAttempt(el);
                 el.mode = fallback;
                 el.src = url;
             }, 0);
@@ -1278,11 +1573,40 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         });
     }
 
-    // Keep the tile's last frame as its poster, so coming back to the tab
-    // shows a recent still instead of the one from page load.
+    // Keep a blur of the tile's last shown frame as its poster, so a
+    // reconnect or coming back to the tab shows a recent scene instead of
+    // the one from page load, never a sharp stale frame. Made here from the
+    // video the viewer was watching: no request, nothing stored.
     function capturePoster(el) {
+        const card = el.closest('.cam-card');
+        if (!card || POSTER_ARM === 'none') return;
+        if (POSTER_ARM === 'sharp') return captureSharp(el, card);
+        const t = tileOf(card);
+        const from = t.lastShown;
+        if (!from || !t.displayed.has(from)) return;
+        const v = from.video;
+        if (!v || !v.videoWidth) return;
+        const seq = ++t.capSeq;
+        let canvas;
+        try { canvas = blurFrame(v, v.videoWidth, v.videoHeight); } catch (e) { return; }
+        canvas.toBlob(blob => {
+            if (!blob) return;
+            const url = URL.createObjectURL(blob);
+            const pre = new Image();
+            pre.src = url;
+            pre.decode().then(() => {
+                if (seq !== t.capSeq || !card.isConnected) { URL.revokeObjectURL(url); return; }
+                const img = posterImg(card, true);
+                img.dataset.kind = 'capture';
+                commitPoster(card, img, url, false);
+            }, () => URL.revokeObjectURL(url));
+        }, 'image/jpeg', 0.85);
+    }
+
+    // A/B only (#118): b18's capture, the frame at up to 640 px.
+    function captureSharp(el, card) {
         const v = el.video;
-        const img = el.closest('.cam-card')?.querySelector('.cam-poster');
+        const img = card.querySelector('.cam-poster');
         if (!img || !v || !v.videoWidth || !el.classList.contains('has-frame')) return;
         try {
             const w = Math.min(v.videoWidth, 640);
@@ -1306,9 +1630,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         clearTimeout(el._fallbackTID);
         clearInterval(el._fallbackPoll);
         clearInterval(el._watchdog);
-        el._frameWait = false;
-        el._frameCbs = [];
         capturePoster(el);
+        newAttempt(el);
         safeDisconnect(el);
         // The <video> keeps its dead source (see safeDisconnect), which would
         // cover the poster when the tab is shown again; hide it until the
@@ -1354,6 +1677,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         const card = hi.closest('.cam-card');
         if (document.fullscreenElement !== card || card.classList.contains('hi-live')) return;
         card.classList.add('hi-live');
+        shown(hi);
         stopStream(card.querySelector('video-stream:not(.cam-hi)'));
         applyAudio(card);
     }
@@ -1532,6 +1856,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             document.querySelectorAll('.site-panel').forEach(p => p.classList.remove('active'));
             const panel = document.querySelector(`.site-panel[data-site="${siteIdx}"]`);
             panel.classList.add('active');
+            // Blurs the idle prefetch hadn't reached load now.
+            if (BLUR_POSTERS) loadFallbacks(panel);
 
             // Start streams on the new panel.  Next tick, so the old panel's
             // socket close events can't clobber the new sockets (as on
@@ -2574,11 +2900,13 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 };
                 const framed = els.filter(el => el.classList.contains('has-frame') && el.video && el.video.videoWidth);
                 const img = card.querySelector('.cam-poster');
+                const painted = img && img.getAttribute('src') && img.complete && img.naturalWidth > 0
+                    && !(img.classList.contains('cold') && !img.classList.contains('in'));
                 let why = null;
                 if (framed.length && framed.some(el => !ended(el))) why = null;
-                else if (img && img.complete && img.naturalWidth > 0) why = null;
+                else if (painted) why = null;
                 else if (framed.length) why = 'track-ended';
-                else why = !img ? 'no-poster' : img.complete ? 'poster-failed' : 'poster-loading';
+                else why = !img || !img.getAttribute('src') ? 'no-poster' : img.complete ? 'poster-failed' : 'poster-loading';
                 if (!why) continue;
                 seen.add(name);
                 if (!open.has(name)) open.set(name, {
