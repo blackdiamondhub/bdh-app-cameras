@@ -24,12 +24,21 @@ repainting animations stall WebRTC video decode. See README "Display performance
     video::-webkit-media-controls { display: none !important; }
     /* go2rtc's built-in mode badge ("RTC" / "MSE") */
     video-stream .info { display: none !important; }
+    /* Same words and dot colours as the Cameras page's .cam-status (#112):
+       grey CONNECTING, red LIVE, amber RECONNECTING. No pulse (display GPU). */
     .state {
         position: fixed; top: 16px; right: 16px; padding: 6px 12px; border-radius: 999px; font-size: 12px;
         font-weight: 700; letter-spacing: .08em; color: #c8d4e6; background: rgba(0,0,0,.55);
+        display: flex; align-items: center; gap: .5em;
     }
+    .state::before { content: ""; width: .6em; height: .6em; border-radius: 50%; background: #8a97a8; }
     body[data-state="live"] .state { color: #fff; }
-    body[data-state="live"] .state::before { content: "● "; color: #ff4d4d; }
+    body[data-state="live"] .state::before { background: #ff4d4d; }
+    body[data-state="reconnecting"] .state::before { background: #ffc35c; }
+    /* Wall display: readable across the room. */
+    @media (min-width: 1280px) {
+        .state { font-size: 20px; padding: 8px 16px; }
+    }
     .cam-card { position: fixed; inset: 0; }
     .cam-spk {
         position: fixed; z-index: 5; top: 56px; right: 16px; width: 56px; height: 56px; border-radius: 50%;
@@ -40,6 +49,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
     .cam-spk .spk-off, .cam-spk.on .spk-on { display: block; }
     .cam-spk .spk-on, .cam-spk.on .spk-off { display: none; }
     .cam-spk.on { background: rgba(91,164,230,.85); border-color: #9cc9f2; }
+    /* Clear of the taller wide-screen label (~14 px gap; 60-69 px tops are\n       reserved by test_no_hub_navbar_offsets). */
+    @media (min-width: 1280px) { .cam-spk { top: 70px; } }
 {% include "cameras/_talk_style.html" %}
 {% include "cameras/_unlock_style.html" %}
     .cam-unlock-wrap { display: flex; left: 24px; bottom: 54px; }
@@ -284,16 +295,19 @@ repainting animations stall WebRTC video decode. See README "Display performance
     }
 
     // The label says LIVE only while a player (main or low) is showing frames
-    // and not stalled; until the first frame, and through a reconnect, it
-    // says CONNECTING (issue #112). Set from visible(), not from 'playing',
+    // and not stalled. Until the first frame it says CONNECTING; once it has
+    // been live, a stall or reconnect says RECONNECTING (issue #112, the same
+    // words as the Cameras page). Set from visible(), not from 'playing',
     // which fires before anything is on screen.
+    let wasLive = false;
     function liveLabel() {
         const on = [...document.querySelectorAll('video-stream.has-frame')]
             .some(p => p.isConnected && !p._waiting);
-        const state = on ? 'live' : 'connecting';
+        wasLive = wasLive || on;
+        const state = on ? 'live' : wasLive ? 'reconnecting' : 'connecting';
         if (document.body.dataset.state === state) return;
         document.body.dataset.state = state;
-        document.querySelector('.state').textContent = on ? 'LIVE' : 'CONNECTING';
+        document.querySelector('.state').textContent = state.toUpperCase();
     }
 
     // The one place a player becomes visible (main or low, WebRTC or MSE, first
