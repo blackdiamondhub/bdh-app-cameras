@@ -1662,19 +1662,45 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             const card = el.closest('.cam-card');
             const again = (el._opens = (el._opens || 0) + 1) > 1;  // not startStream's own open
             if (el.dataset.active && card && card._tile && card._tile.displayed.has(el)) {
-                capturePoster(el);
+                // Already taken when the socket or peer connection dropped;
+                // the frame may be gone by now, so never replace it here.
+                if (!el._capHeld) capturePoster(el);
                 if (again) markReconnecting(card, el);
             }
-            return onopen.apply(this, arguments);
+            el._capHeld = false;
+            const r = onopen.apply(this, arguments);
+            hookPeer(el);
+            return r;
         };
         el.onclose = function () {
             const card = el.closest('.cam-card');
             if (card && el.dataset.active && el.wsState !== WebSocket.CLOSED
                     && card._tile && card._tile.displayed.has(el)) {
                 capturePoster(el);
+                el._capHeld = true;
                 markReconnecting(card, el);
             }
             return onclose.apply(this, arguments);
+        };
+    }
+    // A failed peer connection is closed before onconnect runs, and closing
+    // it ends the tracks, so by the next onopen the frame is gone. Take the
+    // blur just before VideoRTC closes the peer connection that is playing
+    // (pcState still OPEN; its own teardowns mark it CLOSED first).
+    function hookPeer(el) {
+        const pc = el.pc;
+        if (!pc || pc._hooked) return;
+        pc._hooked = true;
+        const close = pc.close;
+        pc.close = function () {
+            const card = el.closest('.cam-card');
+            if (el.pc === pc && el.pcState === WebSocket.OPEN && el.dataset.active
+                    && card && card._tile && card._tile.displayed.has(el)) {
+                capturePoster(el);
+                el._capHeld = true;
+                markReconnecting(card, el);
+            }
+            return close.apply(this, arguments);
         };
     }
     function markReconnecting(card, el) {

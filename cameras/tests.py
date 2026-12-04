@@ -3463,7 +3463,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             "document.querySelector('.site-tab[data-site=\"0\"]').click();\n" + state)
         self.assertEqual(back, ['connecting', 'rgb(138, 151, 168)', False, 32])
         self._until(self.FRAMES + " >= 2", 20)
-        self.assertEqual(self.driver.execute_script(state)[0], 'live')
+        # The badge follows 'playing'/'timeupdate', which can land just after the frame callback.
+        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 5)
         self.assertTrue(self.driver.execute_script(state)[2])
         self.assertEqual(cams, 2)
 
