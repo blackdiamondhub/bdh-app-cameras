@@ -176,13 +176,19 @@ def live_derived(key, name, make, now=None):
         _derive_slot.release()
 
 
-def live_warm(key, fetch):
+def live_warm(key, fetch, now=None):
     """Fetch the live still for ``key`` in the background, at most once at a time.
 
     For callers that must not wait (the doorbell pop-up): however many ask
-    while a fetch for ``key`` is running, Protect is asked once.
+    while a fetch for ``key`` is running, Protect is asked once, and a caller
+    that arrives after one has finished (its cache miss is out of date) doesn't
+    start another.
     """
+    now = time.monotonic() if now is None else now
     with _live_lock:
+        entry = _live.get(key)
+        if entry is not None and now - entry[0] <= LIVE_MAX_AGE:
+            return
         _refresh_async(key, fetch)
 
 
@@ -193,22 +199,26 @@ BLUR_RADIUS = 1.5
 BLUR_MAX_BYTES = 1024 * 1024
 BLUR_MAX_SIDE = 8192    # no camera still is bigger
 BLUR_MAX_ASPECT = 4     # camera stills are 4:3 to 16:9, portrait or not
+BLUR_MAX_PIXELS = 16_000_000  # Protect stills are JPEG and at most 4K-ish
 
 
 def blurred(data):
     """A heavily blurred, BLUR_W px wide JPEG of the still ``data``.
 
-    Raises on anything that isn't a camera-like image, before decoding it;
-    callers treat that as no poster (black).
+    Raises on anything that isn't a camera-like JPEG, before decoding it;
+    callers treat that as no poster (black). Protect stills are always JPEG,
+    whose draft() decode stays small; other formats would decode full size.
     """
     from PIL import Image, ImageFilter
 
     if not data or len(data) > BLUR_MAX_BYTES:
         raise ValueError("still missing or too big to blur")
     img = Image.open(io.BytesIO(data))  # reads the header only
+    if img.format != 'JPEG':
+        raise ValueError(f"still is {img.format}, not JPEG")
     w, h = img.size
     if not (0 < w <= BLUR_MAX_SIDE and 0 < h <= BLUR_MAX_SIDE) or \
-            max(w, h) > BLUR_MAX_ASPECT * min(w, h):
+            w * h > BLUR_MAX_PIXELS or max(w, h) > BLUR_MAX_ASPECT * min(w, h):
         raise ValueError(f"still is not camera shaped ({w}x{h})")
     h = max(1, round(h * BLUR_W / w))
     img.draft('RGB', (BLUR_W * 2, h * 2))  # JPEG: decode at 1/8 scale
