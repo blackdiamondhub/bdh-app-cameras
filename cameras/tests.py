@@ -3483,19 +3483,28 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             }
             return [s / n, hi - lo];""")
 
+    # go2rtc's own reconnect, on either transport: over MSE its socket drops;
+    # over WebRTC (socket already closed) exactly what VideoRTC does when the
+    # peer connection fails.
+    DROP = """const el = document.querySelector('.cam-card[data-camera-id="door1"] video-stream');
+        if (el.ws) { el.ws.close(); return 'mse'; }
+        el.pc.close(); el.pcState = WebSocket.CLOSED; el.pc = null; el.onconnect();
+        return 'webrtc';"""
+
     def test_socket_drop_reconnects_on_a_blur_of_the_last_frame(self):
-        """go2rtc's own reconnect (its socket drops, then the new source
-        empties the <video>): the poster is a blur of the frame on screen,
-        taken before the 'emptied' that clears it, and the tile says
+        """go2rtc's own reconnect (its socket or peer connection drops, then
+        the new source empties the <video>): the poster is a blur of the frame
+        on screen, taken before the 'emptied' that clears it, and the tile says
         RECONNECTING (never CONNECTING) until video is back (PR #122, item 6)."""
         self._page_open()
         self._until(self.FRAMES + " >= 1", 20)
         self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 10)
         n = len(self._tile_events())
-        self.driver.execute_script(
-            "document.querySelector('.cam-card[data-camera-id=\"door1\"] video-stream').ws.close()")
+        transport = self.driver.execute_script(self.DROP)
+        self.assertIn(transport, ('mse', 'webrtc'))
         self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'emptied')", 40)
-        self._until(self.FRAMES + " >= 2", 40)
+        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'frame')", 40)
+        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'state:live')", 20)
         ev = self._tile_events()[n:]
         names = [e[0] for e in ev]
         cap = names.index('src:capture')

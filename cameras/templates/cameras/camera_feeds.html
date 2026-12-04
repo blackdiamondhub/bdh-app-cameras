@@ -1082,6 +1082,9 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         // low-res until then. A tile that lost its stream says RECONNECTING
         // until one plays again.
         const set = state => {
+            // A stopped player (a dead WebRTC source still ticks) never
+            // drives the badge.
+            if (!el.dataset.active) return;
             if (card.classList.contains('hi-live') !== hi) return;
             if (state === 'connecting' && card._reconnecting) state = 'reconnecting';
             if (state === 'live') card._reconnecting = false;
@@ -1530,6 +1533,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         }
         watchState(el);
         hookPlayer(el);
+        el._opens = 0;
         el._quietAt = performance.now();
         watchFrames(el);
         el.src = url;
@@ -1644,17 +1648,23 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         commitPoster(card, img, url, false);
     }
 
-    // go2rtc reconnects on its own when its socket drops: onclose, then
-    // onopen sets the new source, which empties the <video>. Keep a blur of
-    // the frame the viewer was watching before either, and say RECONNECTING
-    // (not CONNECTING) until it plays again.
+    // go2rtc reconnects on its own: over MSE its socket drops (onclose);
+    // over WebRTC the socket is already closed and a failed peer connection
+    // calls onconnect directly. Either way onopen then sets the new source,
+    // which empties the <video>. Keep a blur of the frame the viewer was
+    // watching before that, and say RECONNECTING (not CONNECTING) until it
+    // plays again.
     function hookPlayer(el) {
         if (el._hooked) return;
         el._hooked = true;
         const onopen = el.onopen, onclose = el.onclose;
         el.onopen = function () {
             const card = el.closest('.cam-card');
-            if (el.dataset.active && card && card._tile && card._tile.displayed.has(el)) capturePoster(el);
+            const again = (el._opens = (el._opens || 0) + 1) > 1;  // not startStream's own open
+            if (el.dataset.active && card && card._tile && card._tile.displayed.has(el)) {
+                capturePoster(el);
+                if (again) markReconnecting(card, el);
+            }
             return onopen.apply(this, arguments);
         };
         el.onclose = function () {
