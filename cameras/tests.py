@@ -7690,6 +7690,23 @@ class TrialTests(TestCase):
                 self.assertEqual(resp["Referrer-Policy"], "no-referrer")
         self.assertNotIn("Referrer-Policy", self.client.get("/cameras/"))
 
+    def test_requests_never_create_the_store_and_fail_closed(self):
+        """A ?trial= request can't write to /data, and an unusable data dir is
+        no credential (the default page), never a 500."""
+        resp = self.client.get("/cameras/?trial=nope")
+        self.assertEqual((resp.status_code, resp.context["poster_arm"]), (200, "blur"))
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assertEqual(self.report("nope").status_code, 404)
+        self.assertEqual(os.listdir(self.tmp), [])
+        token = self.trial.mint_load("sharp", 600)
+        with patch.object(self.trial, "_locked", side_effect=PermissionError(13, "denied")):
+            self.assertIsNone(self.trial.consume_load(token))
+            self.assertIsNone(self.trial.consume_report(token))
+            resp = self.client.get(f"/cameras/?trial={token}")
+            self.assertEqual((resp.status_code, resp.context["poster_arm"]), (200, "blur"))
+            self.assertEqual(self.client.post(
+                "/cameras/trial/control/state/", HTTP_X_CAMERAS_TRIAL_CONTROL="x").status_code, 404)
+
     def test_non_finite_numbers_are_refused(self):
         clean = self.trial.clean_report
         out = clean({"ttfb_ms": float("inf"), "tiles": [

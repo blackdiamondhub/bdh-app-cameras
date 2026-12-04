@@ -161,36 +161,53 @@ def check_control(request):
     """True if the request carries a live control token in its header."""
     token = request.META.get(CONTROL_HEADER)
     now = time.time()
-    with _locked():
-        _h, rec = _find(_load()['control'], token)
+    # Requests never create the store, and an unusable data dir fails closed
+    # (no credential), never a 500.
+    if not token or not _path().exists():
+        return False
+    try:
+        with _locked():
+            _h, rec = _find(_load()['control'], token)
+    except OSError:
+        return False
     return rec is not None and rec['exp'] >= now
 
 
 def consume_load(token, info=None):
     """The arm of an unused, live load id, marking it used; else None. Atomic."""
     now = time.time()
-    with _locked():
-        data = _load()
-        h, rec = _find(data['loads'], token)
-        if rec is None or rec['exp'] < now or rec.get('loaded') is not None:
-            return None
-        rec['loaded'] = now
-        rec['info'] = info or {}
-        _save(data)
+    if not token or not _path().exists():
+        return None
+    try:
+        with _locked():
+            data = _load()
+            h, rec = _find(data['loads'], token)
+            if rec is None or rec['exp'] < now or rec.get('loaded') is not None:
+                return None
+            rec['loaded'] = now
+            rec['info'] = info or {}
+            _save(data)
+    except OSError:
+        return None
     return rec['arm']
 
 
 def consume_report(token):
     """``(arm, info)`` for a loaded id's one report within REPORT_WINDOW s; else None. Atomic."""
     now = time.time()
-    with _locked():
-        data = _load()
-        h, rec = _find(data['loads'], token)
-        if rec is None or rec.get('loaded') is None or rec.get('reported') \
-                or now - rec['loaded'] > REPORT_WINDOW:
-            return None
-        rec['reported'] = True
-        _save(data)
+    if not token or not _path().exists():
+        return None
+    try:
+        with _locked():
+            data = _load()
+            h, rec = _find(data['loads'], token)
+            if rec is None or rec.get('loaded') is None or rec.get('reported') \
+                    or now - rec['loaded'] > REPORT_WINDOW:
+                return None
+            rec['reported'] = True
+            _save(data)
+    except OSError:
+        return None
     return rec['arm'], rec.get('info', {})
 
 
