@@ -791,7 +791,11 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         if (card) tileOf(card).attempts++;
         unshown(el);
     }
-    const current = (el, att) => !!att && el._att === att && el.isConnected;
+    // Current = this attempt, still in the page, on a running player and not
+    // a dropped source: a stopped player's queued media events and frame
+    // callbacks never hand off the poster (PR #122 review 3, item 1).
+    const current = (el, att) => !!att && el._att === att && el.isConnected
+        && !!el.dataset.active && !att.dropped;
 
     function tileOf(card) {
         return card._tile || (card._tile = {
@@ -964,7 +968,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             if (!card.querySelector('video-stream')) return;
             recs.set(card, { card, cam: card.dataset.cameraId || card.dataset.name || '', first: null,
                              cutoff: false, win: 0, dropped: 0, total: 0, prev: new Map(),
-                             img: card.querySelector('.cam-poster'), posterMs: null, posterW: 0,
+                             img: card.querySelector('.cam-poster'), posterMs: null, posterW: 0, posterKind: '',
                              unobserved: '', att0: 0 });
         });
         const quality = v => v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
@@ -1014,7 +1018,6 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 const t = now();
                 if (t > FIRST_CUTOFF) { rec.cutoff = true; return; }
                 rec.first = t;
-                rec.posterW = (card.querySelector('.cam-poster') || {}).naturalWidth || 0;
                 rec.att0 = tileOf(card).attempts;
                 if (document.hidden) flag(rec, 'hidden');
                 sample(rec, true);  // the window starts here
@@ -1027,9 +1030,16 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 flag(rec, 'replaced');
             },
             hidden() { recs.forEach(r => { if (inWindow(r)) flag(r, 'hidden'); }); },
-            // Each animation frame: when the poster first became visible.
+            // Each animation frame: when the poster first became visible, and
+            // its width then, whether or not video ever follows (PR #122
+            // review 3, item 2).
             paint(t) {
-                recs.forEach(r => { if (r.posterMs == null && r.first == null && visible(r)) r.posterMs = t; });
+                recs.forEach(r => {
+                    if (r.posterMs != null || r.first != null || !visible(r)) return;
+                    r.posterMs = t;
+                    r.posterW = r.img.naturalWidth;
+                    r.posterKind = r.img.dataset.kind || 'inline';
+                });
             },
             tick() {
                 const t = now();
@@ -1063,9 +1073,12 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                         dropped: r.dropped, total: r.total, unobserved: r.unobserved,
                         complete: r.first != null && r.win >= WINDOW && !r.unobserved,
                         transport: !p ? '' : (p.pc ? 'webrtc' : 'mse'),
-                        poster: r.img ? (r.img.dataset.kind || 'inline') : 'none',
+                        // The poster as it was when it became visible; 'none' if it never did.
+                        poster: r.posterMs != null ? r.posterKind : 'none',
                         poster_ms: r.posterMs, poster_w: r.posterW || 0,
-                        gap_ms: seen.length ? Math.min(...seen) : null,
+                        // Nothing shown by the report: black up to now, censored.
+                        gap_ms: seen.length ? Math.min(...seen) : t,
+                        gap_censored: !seen.length,
                     };
                 });
                 const firsts = tiles.map(x => x.first_ms);
@@ -1158,7 +1171,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             card.dataset.state = state;
         };
         const live = () => {
-            if (el._att && el._att.dropped) return;  // the old source's queued events
+            // the old source's queued events, or a stopped player's
+            if (!el.dataset.active || (el._att && el._att.dropped)) return;
             waitFrame(el, () => { if (hi && el.dataset.active) revealHigh(el); });
             if (hi) {
                 if (!el.dataset.active) return;
@@ -1234,8 +1248,9 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     function waitFrame(el, cb) {
         const v = el.video;
         if (!v) return;
-        // A dropped source (see dropSource) shows nothing until the next one.
-        if (el._att && el._att.dropped) return;
+        // A stopped player, or a dropped source (see dropSource), shows
+        // nothing until the next start or source.
+        if (!el.dataset.active || (el._att && el._att.dropped)) return;
         if (el.classList.contains('has-frame')) { if (cb) cb(); return; }
         if (cb) (el._frameCbs = el._frameCbs || []).push(cb);
         if (el._frameWait) return;
@@ -1771,7 +1786,9 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         el._att.dropped = true;
         el.classList.remove('has-frame');
         markReconnecting(card, el);
-    }    function markReconnecting(card, el) {
+    }
+
+    function markReconnecting(card, el) {
         card._reconnecting = true;
         if (card.classList.contains('hi-live') === el.classList.contains('cam-hi')) {
             card.dataset.state = 'reconnecting';

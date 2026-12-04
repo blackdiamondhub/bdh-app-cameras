@@ -739,23 +739,35 @@ def trial_control(request, op):
     """
     if op not in ('state', 'reset', 'prime', 'clear') or not trial.check_control(request):
         raise Http404
+    # ?site= (exact slug, no fallback to the first tab): the roster and the
+    # prime come from that one tab, the one the trial page loads (PR #122
+    # review 3, item 3).
+    slug = _site_slug(request.GET.get('site', ''))
+    roster = None
+    if slug:
+        tab = [s for s in get_protect_cameras() if _site_slug(s.get('name')) == slug]
+        if len(tab) != 1:
+            return JsonResponse({'error': 'unknown site'}, status=400)
+        roster = [c['camera_id'] for c in tab[0].get('cameras', []) if c.get('camera_id')]
     if op == 'reset':
         frames.live_reset_derived()
     elif op == 'clear':
         frames.live_clear()
     elif op == 'prime':
+        if roster is None:
+            return JsonResponse({'error': 'site required'}, status=400)
         primed = {}
-        for site in get_protect_cameras():
-            for cam in site.get('cameras', []):
-                cid = cam.get('camera_id')
-                if not cid:
-                    continue
-                try:
-                    primed[cid] = bool(frames.live_refresh((cid, POSTER_W), _fetch_live, wait=10))
-                except frames.Busy:
-                    primed[cid] = False
-        return JsonResponse({'primed': primed, 'state': frames.live_state()})
-    return JsonResponse(frames.live_state())
+        for cid in roster:
+            try:
+                primed[cid] = bool(frames.live_refresh((cid, POSTER_W), _fetch_live, wait=10))
+            except frames.Busy:
+                primed[cid] = False
+        return JsonResponse({'site': slug, 'roster': roster, 'primed': primed,
+                             'state': frames.live_state()})
+    out = frames.live_state()
+    if roster is not None:
+        out = {**out, 'site': slug, 'roster': roster}
+    return JsonResponse(out)
 
 
 @require_POST

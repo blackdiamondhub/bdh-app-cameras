@@ -3468,6 +3468,37 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertTrue(self.driver.execute_script(state)[2])
         self.assertEqual(cams, 2)
 
+    def test_a_stopped_player_ignores_queued_media_events(self):
+        """PR #122 review 3, item 1: after stopStream (tab left), a queued
+        'playing'/'timeupdate' and frame callbacks from the old source never
+        mark a frame, hand off the poster or say LIVE."""
+        from selenium.webdriver.common.by import By
+        self._page_open()
+        self._patched_sites()
+        self._until(self.FRAMES + " >= 1", 30)
+        self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="1"]').click()
+        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"] .cam-poster')"
+                    ".dataset.kind === 'capture'", 5)
+        got = self.driver.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            const card = document.querySelector('.cam-card[data-camera-id="door1"]');
+            const el = card.querySelector('video-stream');
+            const v = el.video;
+            // The dead source still "presents" frames, and has a size.
+            v.requestVideoFrameCallback = cb => setTimeout(() => cb(performance.now(), {}), 0);
+            Object.defineProperty(v, 'videoWidth', { get: () => 640, configurable: true });
+            const before = [!!el.dataset.active, card.dataset.state];
+            v.dispatchEvent(new Event('playing'));
+            v.dispatchEvent(new Event('timeupdate'));
+            setTimeout(() => done({
+                before, hasFrame: el.classList.contains('has-frame'), state: card.dataset.state,
+                posterOff: card.classList.contains('poster-off'),
+                displayed: window.__camTile(card).displayed.size,
+            }), 300);""")
+        self.assertEqual(got['before'], [False, 'connecting'])
+        self.assertEqual((got['hasFrame'], got['state'], got['posterOff'], got['displayed']),
+                         (False, 'connecting', False, 0))
+
     def _poster_pixels(self):
         """Mean and spread of door1's poster pixels (a black or empty one is ~0, ~0)."""
         return self.driver.execute_script("""
@@ -3887,6 +3918,34 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         a, b = out
         self.assertEqual((a['poster_ms'], a['gap_ms']), (700, 700))
         self.assertEqual((b['poster_ms'], b['gap_ms']), (None, 1500))
+        self.assertEqual((a['poster'], a['poster_w'], b['poster'], b['poster_w']), ('inline', 1, 'none', 0))
+        self.assertFalse(a['gap_censored'] or b['gap_censored'])
+
+    def test_reporter_records_the_poster_without_video_and_censors_a_blank_tile(self):
+        """PR #122 review 3, item 2: the poster's width is recorded when it
+        becomes visible even if no frame ever follows, and a tile that shows
+        nothing reports its gap censored at the report time, not null."""
+        out = self._reporter("""
+            const img = document.createElement('img');
+            img.className = 'cam-poster';
+            img.style.transition = 'none';
+            img.dataset.kind = 'fallback';
+            img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+            __cards.a.appendChild(img);
+            document.body.appendChild(__cards.a);
+            __cards.a.style.display = 'block';
+            return new Promise(done => img.decode().then(() => {
+                const r = __camTrialReporter([__cards.a, __cards.b], () => __T, b => __sent.push(b));
+                r.paint(400);
+                img.removeAttribute('src');      // later gone: what it was when visible counts
+                __T = 31000;
+                __cards.a.remove();
+                done(r.send('deadline').tiles);
+            }));""")
+        a, b = out
+        self.assertEqual((a['first_ms'], a['poster'], a['poster_w'], a['poster_ms']), (None, 'fallback', 1, 400))
+        self.assertEqual((a['gap_ms'], a['gap_censored']), (400, False))
+        self.assertEqual((b['poster'], b['poster_w'], b['gap_ms'], b['gap_censored']), ('none', 0, 31000, True))
 
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
@@ -7863,16 +7922,36 @@ class TrialTests(TestCase):
     def test_control_operations(self):
         control = self.trial.mint_control(600)
         h = {"HTTP_X_CAMERAS_TRIAL_CONTROL": control}
+        url = "/cameras/trial/control/prime/"
+        # PR #122 review 3, item 3: prime and the roster come from one
+        # pinned tab, by exact slug; another NVR's camera never enters it.
         with patch("cameras.views._fetch_live", return_value=_checker_jpeg()) as fetch:
-            primed = self.client.post("/cameras/trial/control/prime/", **h).json()
-        self.assertEqual(primed["primed"], {"pub": True, "shed": True, "priv": True})
-        self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(self.client.post(url, **h).status_code, 400)
+            self.assertEqual(self.client.post(url + "?site=nowhere", **h).status_code, 400)
+            self.assertEqual(fetch.call_count, 0)
+            primed = self.client.post(url + "?site=home", **h).json()
+        self.assertEqual((primed["site"], primed["roster"]), ("home", ["pub", "shed"]))
+        self.assertEqual(primed["primed"], {"pub": True, "shed": True})
+        self.assertEqual(sorted(primed["state"]["stills"]), ["pub:640", "shed:640"])
+        self.assertEqual(fetch.call_count, 2)
+        state = self.client.post("/cameras/trial/control/state/?site=cabin", **h).json()
+        self.assertEqual((state["site"], state["roster"]), ("cabin", ["priv"]))
         frames_mod.live_derive(("pub", 640), 'blur', frames_mod.blurred)
         state = self.client.post("/cameras/trial/control/reset/", **h).json()
-        self.assertEqual((state["derived"], len(state["stills"])), (0, 3))
+        self.assertEqual((state["derived"], len(state["stills"])), (0, 2))
         state = self.client.post("/cameras/trial/control/clear/", **h).json()
         self.assertEqual((state["stills"], state["epoch"] > 0), ({}, True))
 
+    def test_load_snapshot_matches_the_control_roster(self):
+        """The page's load-time record lists the same tab's cameras the
+        control op primes, so the harness can compare them."""
+        control = self.trial.mint_control(600)
+        h = {"HTTP_X_CAMERAS_TRIAL_CONTROL": control}
+        roster = self.client.post("/cameras/trial/control/state/?site=home", **h).json()["roster"]
+        token = self.trial.mint_load("blur", 600)
+        self.client.get(f"/cameras/?site=home&trial={token}")
+        _, info = self.trial.consume_report(token)
+        self.assertEqual((info["site"], sorted(info["cams"])), ("home", sorted(roster)))
     def test_expired_credentials(self):
         token = self.trial.mint_load("blur", 60)
         control = self.trial.mint_control(60)
@@ -8012,6 +8091,12 @@ class TrialTests(TestCase):
         for why in ("hidden", "no_counters", "no_frame", "short", "replaced"):
             self.assertFalse(clean({"tiles": [{**base, "unobserved": why}]})["tiles"][0]["complete"], why)
         self.assertFalse(clean({"tiles": [{**base, "total": None}]})["tiles"][0]["complete"])
+
+    def test_gap_censored_is_kept_only_as_true(self):
+        clean = self.trial.clean_report
+        self.assertIs(clean({"tiles": [{"gap_ms": 31000, "gap_censored": True}]})["tiles"][0]["gap_censored"], True)
+        for bad in (False, None, 1, "yes"):
+            self.assertIs(clean({"tiles": [{"gap_censored": bad}]})["tiles"][0]["gap_censored"], False, bad)
 
     def test_store_is_locked_across_processes_and_written_atomically(self):
         import multiprocessing

@@ -274,6 +274,8 @@ def clean_report(raw):
         tile.update({k: _num(t.get(k), FRAMES_MAX) for k in _TILE_FRAMES})
         for k, allowed in _TILE_ENUM.items():
             tile[k] = t.get(k) if t.get(k) in allowed else ''
+        # gap_ms is the report time when the tile never showed anything.
+        tile['gap_censored'] = t.get('gap_censored') is True
         tile['complete'] = t.get('complete') is True and (tile['window_ms'] or 0) >= 10_000 \
             and tile['unobserved'] == '' and tile['first_ms'] is not None \
             and tile['dropped'] is not None and tile['total'] is not None
