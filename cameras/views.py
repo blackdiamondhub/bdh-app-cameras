@@ -319,13 +319,7 @@ def _cached_poster(camera_id):
         return 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
     if frames.live_peek(key) is not None:
         return None  # cached but the blur failed or is busy: black, no refetch
-
-    def warm():
-        try:
-            frames.live_get(key, _fetch_live)
-        except Exception as err:
-            logger.debug("Poster warm failed for %s: %s", camera_id, err)
-    threading.Thread(target=warm, daemon=True).start()
+    frames.live_warm(key, _fetch_live)  # one fetch per camera, however many ask
     return None
 
 

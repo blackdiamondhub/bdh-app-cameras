@@ -153,20 +153,37 @@ def live_derived(key, name, make, now=None):
             return done[1]
     if not _derive_slot.acquire(blocking=False):
         return None
+    # The slot stays held until the result is published, so a request that
+    # gets it next finds the result instead of converting the same still again.
     try:
-        out = make(source)
-    except Exception as err:
-        logger.debug("Could not derive %s for %s: %s", name, key, err)
-        out = None
+        with _live_lock:
+            done = _derived.get((key, name))
+            if done is not None and done[0] is source:
+                return done[1]
+        try:
+            out = make(source)
+        except Exception as err:
+            logger.debug("Could not derive %s for %s: %s", name, key, err)
+            out = None
+        if not out:
+            return None
+        with _live_lock:
+            entry = _live.get(key)
+            if entry is not None and entry[1] is source:
+                _derived[(key, name)] = (source, out)
+        return out
     finally:
         _derive_slot.release()
-    if not out:
-        return None
+
+
+def live_warm(key, fetch):
+    """Fetch the live still for ``key`` in the background, at most once at a time.
+
+    For callers that must not wait (the doorbell pop-up): however many ask
+    while a fetch for ``key`` is running, Protect is asked once.
+    """
     with _live_lock:
-        entry = _live.get(key)
-        if entry is not None and entry[1] is source:
-            _derived[(key, name)] = (source, out)
-    return out
+        _refresh_async(key, fetch)
 
 
 # Pop-up stand-in (issue #109): a still this small, blurred and stretched to
@@ -174,22 +191,26 @@ def live_derived(key, name, make, now=None):
 BLUR_W = 32
 BLUR_RADIUS = 1.5
 BLUR_MAX_BYTES = 1024 * 1024
-BLUR_MAX_PIXELS = 16_000_000
+BLUR_MAX_SIDE = 8192    # no camera still is bigger
+BLUR_MAX_ASPECT = 4     # camera stills are 4:3 to 16:9, portrait or not
 
 
 def blurred(data):
     """A heavily blurred, BLUR_W px wide JPEG of the still ``data``.
 
-    Raises on anything that isn't a sane image; callers treat that as no poster.
+    Raises on anything that isn't a camera-like image, before decoding it;
+    callers treat that as no poster (black).
     """
     from PIL import Image, ImageFilter
 
     if not data or len(data) > BLUR_MAX_BYTES:
         raise ValueError("still missing or too big to blur")
-    img = Image.open(io.BytesIO(data))
-    if img.width * img.height > BLUR_MAX_PIXELS:
-        raise ValueError("still too big to blur")
-    h = max(1, round(img.height * BLUR_W / img.width))
+    img = Image.open(io.BytesIO(data))  # reads the header only
+    w, h = img.size
+    if not (0 < w <= BLUR_MAX_SIDE and 0 < h <= BLUR_MAX_SIDE) or \
+            max(w, h) > BLUR_MAX_ASPECT * min(w, h):
+        raise ValueError(f"still is not camera shaped ({w}x{h})")
+    h = max(1, round(h * BLUR_W / w))
     img.draft('RGB', (BLUR_W * 2, h * 2))  # JPEG: decode at 1/8 scale
     img = img.convert('RGB')
     img = img.resize((BLUR_W, h), Image.BILINEAR, reducing_gap=2.0)
@@ -207,6 +228,7 @@ def _refresh(key, fetch):
                 last = _live.get(key, [0, b'', time.monotonic()])[2]
                 _live[key] = [time.monotonic(), data, last]
                 _drop_derived(key)
+                _ensure_warmer(fetch)
     except Exception as err:
         logger.debug("Live still refresh failed for %s: %s", key, err)
     finally:
