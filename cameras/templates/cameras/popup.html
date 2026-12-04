@@ -49,8 +49,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
     .cam-spk .spk-off, .cam-spk.on .spk-on { display: block; }
     .cam-spk .spk-on, .cam-spk.on .spk-off { display: none; }
     .cam-spk.on { background: rgba(91,164,230,.85); border-color: #9cc9f2; }
-    /* Clear of the taller wide-screen label (12 px gap). */
-    @media (min-width: 1280px) { .cam-spk { top: 68px; } }
+    /* Clear of the taller wide-screen label (~14 px gap; 60-69 px tops are\n       reserved by test_no_hub_navbar_offsets). */
+    @media (min-width: 1280px) { .cam-spk { top: 70px; } }
 {% include "cameras/_talk_style.html" %}
 {% include "cameras/_unlock_style.html" %}
     .cam-unlock-wrap { display: flex; left: 24px; bottom: 54px; }
