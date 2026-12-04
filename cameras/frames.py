@@ -57,6 +57,7 @@ def clear():
         _size = 0
     with _live_lock:
         _live.clear()
+        _derived.clear()
 
 
 def render(camera_id, ts, data, width):
@@ -83,6 +84,10 @@ LIVE_WARM_FOR = 2 * 3600  # keep refreshing posters requested within this window
 LIVE_WARM_EVERY = 60
 
 _live = {}  # (camera_id, width) -> [fetched_at, data, last_requested]
+# (key, name) -> (source bytes, derived bytes); only valid while the live
+# entry still holds that exact source object (see live_derived).
+_derived = {}
+_derive_slot = threading.Lock()
 _live_busy = set()
 _live_lock = threading.Lock()
 _warmer = None
@@ -105,6 +110,7 @@ def live_get(key, fetch, now=None):
     if data:
         with _live_lock:
             _live[key] = [time.monotonic(), data, now]
+            _drop_derived(key)
             _ensure_warmer(fetch)
     return data
 
@@ -120,6 +126,79 @@ def live_peek(key, now=None):
         return entry[1]
 
 
+def _drop_derived(key):
+    # Caller holds _live_lock.
+    for k in [k for k in _derived if k[0] == key]:
+        del _derived[k]
+
+
+def live_derived(key, name, make, now=None):
+    """``make(still)`` for the cached live still at ``key`` (never fetches), or None.
+
+    The result is cached against the exact still it came from, so a refreshed,
+    expired, evicted or cleared still never serves an old result, and a
+    conversion that finishes after a refresh doesn't overwrite the newer one.
+    One conversion runs at a time; if one is already running, or ``make``
+    fails or returns nothing, the answer is None.
+    """
+    now = time.monotonic() if now is None else now
+    with _live_lock:
+        entry = _live.get(key)
+        if entry is None or now - entry[0] > LIVE_MAX_AGE:
+            return None
+        entry[2] = now
+        source = entry[1]
+        done = _derived.get((key, name))
+        if done is not None and done[0] is source:
+            return done[1]
+    if not _derive_slot.acquire(blocking=False):
+        return None
+    try:
+        out = make(source)
+    except Exception as err:
+        logger.debug("Could not derive %s for %s: %s", name, key, err)
+        out = None
+    finally:
+        _derive_slot.release()
+    if not out:
+        return None
+    with _live_lock:
+        entry = _live.get(key)
+        if entry is not None and entry[1] is source:
+            _derived[(key, name)] = (source, out)
+    return out
+
+
+# Pop-up stand-in (issue #109): a still this small, blurred and stretched to
+# full screen shows the scene's colours and shapes but no stale detail.
+BLUR_W = 32
+BLUR_RADIUS = 1.5
+BLUR_MAX_BYTES = 1024 * 1024
+BLUR_MAX_PIXELS = 16_000_000
+
+
+def blurred(data):
+    """A heavily blurred, BLUR_W px wide JPEG of the still ``data``.
+
+    Raises on anything that isn't a sane image; callers treat that as no poster.
+    """
+    from PIL import Image, ImageFilter
+
+    if not data or len(data) > BLUR_MAX_BYTES:
+        raise ValueError("still missing or too big to blur")
+    img = Image.open(io.BytesIO(data))
+    if img.width * img.height > BLUR_MAX_PIXELS:
+        raise ValueError("still too big to blur")
+    h = max(1, round(img.height * BLUR_W / img.width))
+    img.draft('RGB', (BLUR_W * 2, h * 2))  # JPEG: decode at 1/8 scale
+    img = img.convert('RGB')
+    img = img.resize((BLUR_W, h), Image.BILINEAR, reducing_gap=2.0)
+    img = img.filter(ImageFilter.GaussianBlur(BLUR_RADIUS))
+    out = io.BytesIO()
+    img.save(out, 'JPEG', quality=85)
+    return out.getvalue()
+
+
 def _refresh(key, fetch):
     try:
         data = fetch(key)
@@ -127,6 +206,7 @@ def _refresh(key, fetch):
             with _live_lock:
                 last = _live.get(key, [0, b'', time.monotonic()])[2]
                 _live[key] = [time.monotonic(), data, last]
+                _drop_derived(key)
     except Exception as err:
         logger.debug("Live still refresh failed for %s: %s", key, err)
     finally:
@@ -158,6 +238,7 @@ def _warm_loop(fetch):
             for key, (fetched, _data, last) in list(_live.items()):
                 if now - last > LIVE_WARM_FOR:
                     del _live[key]
+                    _drop_derived(key)
                 elif now - fetched > LIVE_FRESH:
                     _refresh_async(key, fetch)
 

@@ -1812,6 +1812,18 @@ class PopupTimingTests(TestCase):
         self.assertNotIn('push_ms', line)
         self.assertIn('"summary":"html 700"', line)
 
+    def test_report_names_its_poster_and_trial(self):
+        # The #109 A/B joins each report to the ring that opened it by trial id.
+        with patch('cameras.views.time.time', return_value=2000.25):
+            line = self._post({'cam': 'door1', 'sent': 900, 'poster': 'blur', 'trial': 'ab-7',
+                               't': {'html': 300, 'handoff': 850, 'shown': 851}})
+        self.assertIn('"recv":2000.25', line)
+        self.assertIn('[poster=blur trial=ab-7] html 300 > handoff 850 > shown 851', line)
+        with patch('cameras.views.time.time', return_value=2010.0):
+            line = self._post({'cam': 'door1', 'sent': 10900, 'poster': 'none', 'trial': 'ab-7',
+                               'why': 'perf', 'perf': {'fps': 59.8, 'dropped': 0}})
+        self.assertIn('[poster=none trial=ab-7] perf fps 59.8 dropped 0', line)
+
     def _fake_alerts(self, push):
         import contextlib
         import sys
@@ -2982,6 +2994,76 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertEqual(self.driver.execute_script(
             "return document.querySelectorAll('video-stream.cam-audio').length"), 0)
 
+    # Logs, from the first parse, whether the poster is in the page, when it
+    # goes, when a player first shows video, and any poster that comes back.
+    POSTER_WATCH = """
+        window.__poster = {events: []};
+        const log = what => __poster.events.push([what, Math.round(performance.now())]);
+        document.addEventListener('DOMContentLoaded', () => {
+            __poster.atLoad = !!document.querySelector('img.poster');
+        });
+        new MutationObserver(list => {
+            for (const m of list) {
+                if (m.type === 'attributes' && m.target.matches('video-stream') &&
+                        m.target.classList.contains('has-frame') &&
+                        !(m.oldValue || '').split(' ').includes('has-frame'))
+                    log('frame:' + m.target.className.split(' ')[0]);
+                for (const n of m.removedNodes || []) if (n.matches?.('img.poster')) log('removed');
+                for (const n of m.addedNodes || [])
+                    if (n.matches?.('img.poster') && document.readyState !== 'loading') log('added');
+            }
+        }).observe(document, {subtree: true, childList: true, attributes: true,
+                              attributeFilter: ['class'], attributeOldValue: true});
+    """
+
+    def _popup_poster_handoff(self, no_rvfc=False):
+        """Open door1's pop-up on a poster, let it go live, then force a
+        reconnect; return the poster log."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._patch_talk_cams(bridge=False)
+        tiny = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+        poster = patch('cameras.views._cached_poster', return_value=tiny)
+        poster.start()
+        self.addCleanup(poster.stop)
+        source = self.POSTER_WATCH
+        if no_rvfc:
+            source = 'delete HTMLVideoElement.prototype.requestVideoFrameCallback;\n' + source
+        script = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': source})
+        self.addCleanup(self.driver.execute_cdp_cmd,
+                        'Page.removeScriptToEvaluateOnNewDocument', script)
+        self.driver.get(f'{self.live_server_url}/cameras/popup/door1/')
+        frames = "return __poster.events.filter(e => e[0].startsWith('frame:')).length"
+        WebDriverWait(self.driver, 20).until(lambda d: d.execute_script(frames) >= 1)
+        first = self.driver.execute_script("return document.querySelector('video-stream.cam-main')")
+        self.assertIsNone(self.driver.execute_script("return document.querySelector('img.poster')"))
+        # Kill the live stream under the player: the watchdog sees it stall
+        # and replaces the player, which shows video again on a new element.
+        self.driver.execute_script("document.querySelector('video-stream.cam-main').ondisconnect()")
+        WebDriverWait(self.driver, 30).until(lambda d: d.execute_script(frames) >= 2)
+        self.assertNotEqual(first, self.driver.execute_script(
+            "return document.querySelector('video-stream.cam-main')"), 'player was replaced')
+        return self.driver.execute_script("return __poster")
+
+    def _assert_handoff(self, log):
+        events = [e[0] for e in log['events']]
+        self.assertTrue(log['atLoad'], 'poster painted with the page')
+        self.assertNotIn('added', events)
+        self.assertEqual(events.count('removed'), 1, events)
+        self.assertEqual(sorted(events[:2]), ['frame:cam-main', 'removed'], events)
+        self.assertEqual(log['events'][0][1], log['events'][1][1],
+                         'poster goes in the same task the video shows')
+        self.assertIsNone(self.driver.execute_script("return document.querySelector('img.poster')"))
+
+    def test_popup_poster_goes_when_video_shows_and_stays_gone(self):
+        """#109: the stand-in is only there until the first frame, and a
+        reconnect never brings a stale picture back."""
+        self._assert_handoff(self._popup_poster_handoff())
+
+    def test_popup_poster_handoff_without_frame_callbacks(self):
+        """Same on a browser without requestVideoFrameCallback."""
+        self._assert_handoff(self._popup_poster_handoff(no_rvfc=True))
+
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
         from selenium.webdriver.common.by import By
@@ -4092,10 +4174,11 @@ class EventTemplateTests(TestCase):
         import time
         from cameras import frames
         mock_cameras.return_value = self.CAMS
-        cached = {("cam1", 640): [time.monotonic(), b"jpg", 0]}
-        with patch.dict(frames._live, cached, clear=True):
+        cached = {("cam1", 640): [time.monotonic(), _checker_jpeg(), 0]}
+        with patch.dict(frames._live, cached, clear=True), patch.dict(frames._derived, {}, clear=True):
             html = Client().get("/cameras/popup/cam1/").content.decode()
-        self.assertIn('<img class="poster" alt="" src="data:image/jpeg;base64,anBn">', html)
+        self.assertIn('<img class="poster" alt="" src="data:image/jpeg;base64,', html)
+        self.assertIn('data-poster="blur"', html)
         # Cold cache: no poster (never a blocking Protect fetch or the
         # admin-only snapshot URL), but the still is fetched for next time.
         with patch.dict(frames._live, {}, clear=True), \
@@ -4108,9 +4191,257 @@ class EventTemplateTests(TestCase):
                 time.sleep(0.02)
             warmed = frames._live.get(("cam1", 640))
         self.assertNotIn('class="poster"', html)
+        self.assertIn('data-poster="cold"', html)
         self.assertNotIn("/snapshot/", html)
         fetch.assert_called_once_with(("cam1", 640))
         self.assertEqual(warmed[1], b"new")
+
+
+def _checker_jpeg(w=640, h=480, sq=40):
+    """A high-detail still: a sharp copy of it is all hard edges."""
+    import io
+    from PIL import Image, ImageDraw
+    img = Image.new('RGB', (w, h), 'white')
+    draw = ImageDraw.Draw(img)
+    for y in range(0, h, sq):
+        for x in range(0, w, sq):
+            if (x // sq + y // sq) % 2:
+                draw.rectangle([x, y, x + sq - 1, y + sq - 1], fill='black')
+    out = io.BytesIO()
+    img.save(out, 'JPEG', quality=90)
+    return out.getvalue()
+
+
+def _detail(jpeg, size=(640, 480)):
+    """How much of the checkerboard survives, shown at ``size`` the way a
+    browser stretches it: the grey level's spread (127 sharp, ~0 a flat blur)."""
+    import io
+    from PIL import Image, ImageStat
+    img = Image.open(io.BytesIO(jpeg)).convert('L').resize(size, Image.BILINEAR)
+    return ImageStat.Stat(img).stddev[0]
+
+
+# A pop-up poster must be at most this wide and keep at most this much of
+# _checker_jpeg's detail; a still that passes is no stale picture (issue #109).
+POPUP_POSTER_MAX_W = 64
+POPUP_POSTER_MAX_DETAIL = 16
+
+
+class PopupPosterAssertions:
+    def assertNoSharpStill(self, html, source=None):
+        """Every image in a rendered pop-up is a tiny, heavily blurred stand-in."""
+        import base64
+        import io
+        import re
+        from PIL import Image
+        self.assertNotIn('/snapshot/', html)
+        if source is not None:
+            self.assertNotIn(base64.b64encode(source).decode()[:200], html)
+        # No image by URL: only inline data, all of which is checked below.
+        for attr in re.findall(r'(?<![\w-])(?:src|poster|srcset)\s*=\s*"([^"]*)"', html):
+            self.assertTrue(attr.startswith('data:image/'), attr[:80])
+        self.assertNotRegex(html, r'url\(\s*["\']?(?!data:)[^)"\']*\.(?:jpe?g|png|webp|gif)')
+        images = re.findall(r'data:image/[a-z]+;base64,([A-Za-z0-9+/=]+)', html)
+        for b64 in images:
+            data = base64.b64decode(b64)
+            img = Image.open(io.BytesIO(data))
+            self.assertLessEqual(img.width, POPUP_POSTER_MAX_W, img.size)
+            if img.size != (1, 1):
+                self.assertLess(_detail(data), POPUP_POSTER_MAX_DETAIL)
+        return images
+
+
+@override_settings(
+    GO2RTC_URL='http://localhost:1984',
+    **protect_settings([{'host': '192.168.10.1', 'api_key': 'k', 'name': 'Test Site'}]),
+)
+class PopupPosterTests(PopupPosterAssertions, TestCase):
+    """The doorbell pop-up opens on a blurred stand-in, never a sharp stale still (#109)."""
+    CAMS = EventTemplateTests.CAMS
+
+    def setUp(self):
+        import time
+        from cameras import frames
+        clear_cache()
+        self.source = _checker_jpeg()
+        for p in (patch("cameras.views._register_streams_with_go2rtc"),
+                  patch("cameras.views.get_protect_cameras", return_value=self.CAMS),
+                  patch("cameras.frames._ensure_warmer"),
+                  patch.dict(frames._live, {("cam1", 640): [time.monotonic(), self.source, 0]}, clear=True),
+                  patch.dict(frames._derived, {}, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        fetch = patch("cameras.views._fetch_live", return_value=None)
+        self.fetch = fetch.start()
+        self.addCleanup(fetch.stop)
+
+    def popup(self, query=''):
+        resp = Client().get(f"/cameras/popup/cam1/{query}")
+        self.assertEqual(resp.status_code, 200)
+        return resp.content.decode()
+
+    def test_sharp_fixture_fails_the_check(self):
+        # The check itself catches a sharp still, at full size or shrunk.
+        from cameras import frames
+        self.assertGreater(_detail(self.source), 100)
+        self.assertGreater(_detail(frames.resize(self.source, POPUP_POSTER_MAX_W)), POPUP_POSTER_MAX_DETAIL)
+
+    def test_default_is_a_blurred_stand_in(self):
+        import base64
+        import io
+        from PIL import Image
+        html = self.popup()
+        images = self.assertNoSharpStill(html, self.source)
+        self.assertIn('data-poster="blur"', html)
+        poster = [b for b in images if Image.open(io.BytesIO(base64.b64decode(b))).size != (1, 1)]
+        self.assertEqual(len(poster), 1)
+        self.assertIn(f'<img class="poster" alt="" src="data:image/jpeg;base64,{poster[0]}">', html)
+        self.assertLess(len(base64.b64decode(poster[0])), 4096)
+        self.fetch.assert_not_called()
+
+    def test_unknown_poster_mode_is_blurred(self):
+        html = self.popup('?poster=nope')
+        self.assertNoSharpStill(html, self.source)
+        self.assertIn('data-poster="blur"', html)
+
+    def test_none_is_black_and_does_no_poster_work(self):
+        with patch("cameras.views._cached_poster") as cached, \
+                patch("cameras.frames.blurred") as blur:
+            html = self.popup('?poster=none')
+        cached.assert_not_called()
+        blur.assert_not_called()
+        self.assertNotIn('class="poster"', html)
+        self.assertIn('data-poster="none"', html)
+        self.assertNoSharpStill(html)
+
+    def test_sharp_is_only_on_request(self):
+        # Experiment only (the A/B in #109); goes once the default is decided.
+        import base64
+        html = self.popup('?poster=sharp')
+        self.assertIn(base64.b64encode(self.source).decode(), html)
+        self.assertIn('data-poster="sharp"', html)
+
+    def test_bad_still_is_black_never_the_source(self):
+        from cameras import frames
+        for bad in (b"jpg", b"\xff\xd8\xff\xe0garbage", b"x" * (frames.BLUR_MAX_BYTES + 1)):
+            frames._live[("cam1", 640)][1] = bad
+            frames._derived.clear()
+            html = self.popup()
+            self.assertNotIn('class="poster"', html)
+            self.assertNoSharpStill(html, bad)
+        self.fetch.assert_not_called()  # still cached: no refetch per pop-up
+
+    def test_expired_still_is_black_and_warms_once(self):
+        import time
+        from cameras import frames
+        frames.live_derived(("cam1", 640), 'blur', frames.blurred)
+        frames._live[("cam1", 640)][0] -= frames.LIVE_MAX_AGE + 1
+        html = self.popup()
+        self.assertNotIn('class="poster"', html)
+        self.assertIn('data-poster="cold"', html)
+        for _ in range(50):
+            if self.fetch.called:
+                break
+            time.sleep(0.02)
+        self.fetch.assert_called_once_with(("cam1", 640))
+
+    def test_camera_page_posters_unchanged(self):
+        # The Cameras page keeps the sharp still, even after a pop-up blurred it.
+        import base64
+        self.popup()
+        with patch("cameras.policy.is_admin", return_value=True):
+            html = Client().get("/cameras/").content.decode()
+        self.assertIn('<img class="cam-poster" alt="" src="data:image/jpeg;base64,'
+                      f'{base64.b64encode(self.source).decode()}">', html)
+
+
+class LiveDerivedTests(SimpleTestCase):
+    """frames.live_derived: a result belongs to the exact still it came from."""
+    KEY = ("cam1", 640)
+
+    def setUp(self):
+        import time
+        frames_mod.clear()
+        self.addCleanup(frames_mod.clear)
+        frames_mod._live[self.KEY] = [time.monotonic(), b"one", 0]
+        self.made = []
+
+    def make(self, data):
+        self.made.append(data)
+        return b"blur:" + data
+
+    def derive(self):
+        return frames_mod.live_derived(self.KEY, 'blur', self.make)
+
+    def test_cached_per_still(self):
+        self.assertEqual((self.derive(), self.derive()), (b"blur:one", b"blur:one"))
+        self.assertEqual(self.made, [b"one"])
+
+    def test_refresh_replaces_it(self):
+        self.derive()
+        frames_mod._refresh(self.KEY, lambda key: b"two")
+        self.assertNotIn((self.KEY, 'blur'), frames_mod._derived)
+        self.assertEqual(self.derive(), b"blur:two")
+
+    def test_equal_bytes_from_a_new_fetch_are_a_new_still(self):
+        self.derive()
+        frames_mod._live[self.KEY][1] = bytes(bytearray(b"one"))  # same value, new object
+        self.derive()
+        self.assertEqual(len(self.made), 2)
+
+    def test_expiry_eviction_and_clear(self):
+        self.derive()
+        frames_mod._live[self.KEY][0] -= frames_mod.LIVE_MAX_AGE + 1
+        self.assertIsNone(self.derive())
+        frames_mod._live[self.KEY][0] += frames_mod.LIVE_MAX_AGE + 1
+        frames_mod.clear()
+        self.assertEqual(frames_mod._derived, {})
+        self.assertIsNone(self.derive())
+
+    def test_warm_loop_eviction_drops_it(self):
+        import time
+        self.derive()
+        frames_mod._live[self.KEY][2] = time.monotonic() - frames_mod.LIVE_WARM_FOR - 1
+        clock = MagicMock(monotonic=time.monotonic, sleep=MagicMock(side_effect=[None, StopIteration]))
+        with patch("cameras.frames.time", clock):
+            with self.assertRaises(StopIteration):
+                frames_mod._warm_loop(lambda key: b"x")
+        self.assertNotIn(self.KEY, frames_mod._live)
+        self.assertEqual(frames_mod._derived, {})
+
+    def test_late_conversion_never_overwrites_a_newer_still(self):
+        def slow(data):
+            # The still is refreshed while this one converts.
+            frames_mod._refresh(self.KEY, lambda key: b"two")
+            return b"blur:" + data
+        self.assertEqual(frames_mod.live_derived(self.KEY, 'blur', slow), b"blur:one")
+        self.assertNotIn((self.KEY, 'blur'), frames_mod._derived)
+        self.assertEqual(self.derive(), b"blur:two")
+
+    def test_failure_and_busy_are_none(self):
+        def boom(data):
+            raise OSError("bad jpeg")
+        self.assertIsNone(frames_mod.live_derived(self.KEY, 'blur', boom))
+        self.assertIsNone(frames_mod.live_derived(self.KEY, 'blur', lambda d: b""))
+        with frames_mod._derive_slot:
+            self.assertIsNone(self.derive())
+        self.assertEqual(self.made, [])
+        self.assertEqual(self.derive(), b"blur:one")
+
+    def test_blurred_is_tiny_and_blurred(self):
+        import io
+        from PIL import Image
+        out = frames_mod.blurred(_checker_jpeg())
+        img = Image.open(io.BytesIO(out))
+        self.assertEqual((img.format, img.width), ("JPEG", frames_mod.BLUR_W))
+        self.assertLess(_detail(out), POPUP_POSTER_MAX_DETAIL)
+        for bad in (b"", b"not a jpeg"):
+            with self.assertRaises(Exception):
+                frames_mod.blurred(bad)
+        huge = io.BytesIO()
+        Image.new('L', (5000, 4000)).save(huge, 'PNG')
+        with self.assertRaises(ValueError):
+            frames_mod.blurred(huge.getvalue())
 
 
 from . import popups as popups_mod  # noqa: E402
@@ -5294,6 +5625,48 @@ class GuestPopupTests(GuestTestCase):
         page = self.client.get("/cameras/settings/popups/").context["page"]
         hidden = {c["id"]: c["guest_hidden"] for s in page["sites"] for c in s["cameras"]}
         self.assertEqual(hidden, {"pub": False, "shed": False, "priv": True})
+
+
+from .views import _cached_poster as REAL_CACHED_POSTER  # noqa: E402
+
+
+class GuestPopupPosterTests(PopupPosterAssertions, GuestTestCase):
+    """Guests get the blurred stand-in inline (they can't use the snapshot
+    view), and never anything for a camera hidden from them."""
+
+    def setUp(self):
+        super().setUp()
+        now = time.monotonic()
+        self.source = _checker_jpeg()
+        for p in (patch("cameras.views._cached_poster", new=REAL_CACHED_POSTER),
+                  patch.dict(frames_mod._live, {("pub", 640): [now, self.source, 0],
+                                                ("priv", 640): [now, self.source, 0]}, clear=True),
+                  patch.dict(frames_mod._derived, {}, clear=True),
+                  patch("cameras.frames._ensure_warmer")):
+            p.start()
+            self.addCleanup(p.stop)
+        fetch = patch("cameras.views._fetch_live")
+        self.fetch = fetch.start()
+        self.addCleanup(fetch.stop)
+
+    def test_guest_without_events_gets_an_inline_blur(self):
+        self.guests()
+        self.assertEqual(policy_mod.current()["events"], "off")
+        resp = self.client.get("/cameras/popup/pub/")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertIn('<img class="poster" alt="" src="data:image/jpeg;base64,', html)
+        self.assertTrue(self.assertNoSharpStill(html, self.source))
+        self.fetch.assert_not_called()
+
+    def test_hidden_camera_is_denied_in_every_mode(self):
+        self.guests()
+        with patch("cameras.frames.live_derived") as derive, patch("cameras.frames.live_peek") as peek:
+            for query in ('', '?poster=blur', '?poster=none', '?poster=sharp', '?poster=x'):
+                self.assertEqual(self.client.get(f"/cameras/popup/priv/{query}").status_code, 404, query)
+        derive.assert_not_called()
+        peek.assert_not_called()
+        self.fetch.assert_not_called()
 
 
 class GuestSettingsViewTests(GuestTestCase):

@@ -11,8 +11,9 @@ repainting animations stall WebRTC video decode. See README "Display performance
 <style>
     html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, sans-serif; }
     video-stream, video { display: block; width: 100%; height: 100%; object-fit: contain; background: transparent; }
-    /* Recent still under the video, which stays invisible until it has
-       presented real frames (see waitFrame), so the pop-up never shows black. */
+    /* Blurred stand-in (a tiny still the browser stretches; issue #109) while
+       the video is invisible, i.e. until it has presented real frames (see
+       visible()), which removes it so nothing sits under live video. */
     .poster { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
     video-stream { position: relative; }
     /* Low quality stand-in under the full stream until that has frames. */
@@ -54,7 +55,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
     .cam-hangup:active { background: rgba(60,20,28,.92); }
 </style>
 </head>
-<body data-state="connecting">
+<body data-state="connecting" data-poster="{{ poster_mode }}">
 {% if poster %}<img class="poster" alt="" src="{{ poster }}">{% endif %}
 <div class="cam-card" data-camera-id="{{ camera_id }}"{% if has_mic %} data-has-mic="1"{% endif %}{% if talk_stream %} data-talk-stream="{{ talk_stream }}"{% endif %}>
 {% if low_stream %}<video-stream class="cam-low" data-stream-name="{{ low_stream }}" data-mode="{{ video_mode }}"></video-stream>{% endif %}
@@ -140,7 +141,11 @@ repainting animations stall WebRTC video decode. See README "Display performance
     // video shows or the pop-up gives up. Times are ms since this page's
     // navigation started; the server lines them up with its push.
     const TIMING_URL = '{% url "camera_popup_timing" %}';
-    const T = {cam: document.querySelector('.cam-card').dataset.cameraId, t: {}, n: {lc: 0, rc: 0}, attempts: 0};
+    const query = new URLSearchParams(location.search);
+    const T = {cam: document.querySelector('.cam-card').dataset.cameraId, t: {}, n: {lc: 0, rc: 0}, attempts: 0,
+               poster: document.body.dataset.poster};
+    // A/B runs tag each push (?trial=) so reports join to it (issue #109).
+    if (query.get('trial')) T.trial = query.get('trial').slice(0, 40);
     const mark = k => { if (T.t[k] === undefined) T.t[k] = Math.round(performance.now()); };
     const navEntry = performance.getEntriesByType('navigation')[0];
     if (navEntry) {
@@ -153,21 +158,23 @@ repainting animations stall WebRTC video decode. See README "Display performance
         'nackCount', 'jitterBufferDelay', 'jitterBufferEmittedCount', 'totalDecodeTime', 'decoderImplementation'];
     const pick = (s, keys) => Object.fromEntries(keys.filter(k => s[k] !== undefined).map(k => [k, s[k]]));
 
+    function post(report) {
+        report.sent = Math.round(performance.now());
+        fetch(TIMING_URL, {
+            method: 'POST', body: JSON.stringify(report), keepalive: true,
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+        }).catch(() => {});
+    }
+
     function sendTiming(why) {
         if (timingSent) return;
         timingSent = true;
         clearInterval(timingPoll);
         clearInterval(audioPoll);
         T.why = why;
-        const post = () => {
-            T.sent = Math.round(performance.now());
-            fetch(TIMING_URL, {
-                method: 'POST', body: JSON.stringify(T), keepalive: true,
-                headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
-            }).catch(() => {});
-        };
+        const send = () => post(T);
         const live = pc => pc && pc.connectionState !== 'closed';
-        if (!live(timingPc) && !live(audioPc)) { post(); return; }
+        if (!live(timingPc) && !live(audioPc)) { send(); return; }
         T.stats = [];
         const main = !live(timingPc) ? Promise.resolve() : timingPc.getStats().then(stats => {
             stats.forEach(s => {
@@ -181,7 +188,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
         const sound = !live(audioPc) ? Promise.resolve() : audioPc.getStats().then(stats => stats.forEach(s => {
             if (s.type === 'inbound-rtp') T.stats.push({...pick(s, STAT_KEYS), pc: 'audio'});
         }));
-        Promise.all([main, sound]).catch(e => { T.statsErr = String(e); }).finally(post);
+        Promise.all([main, sound]).catch(e => { T.statsErr = String(e); }).finally(send);
     }
     window.addEventListener('pagehide', () => sendTiming('closed'));
     setTimeout(() => sendTiming('timeout'), 25000);
@@ -275,26 +282,77 @@ repainting animations stall WebRTC video decode. See README "Display performance
         start(next, mode);
     }
 
+    // The one place a player becomes visible (main or low, WebRTC or MSE, first
+    // start or restart). The first time any does, the poster goes for good, so
+    // nothing is composited under live video and a reconnect never brings the
+    // stale picture back. Players already replaced are ignored.
+    function visible(el) {
+        if (!el.isConnected) return false;
+        el.classList.add('has-frame');
+        const poster = document.querySelector('.poster');
+        if (poster) {
+            T.posterW = poster.naturalWidth || 0;
+            poster.remove();
+            mark('handoff');
+        }
+        return true;
+    }
+
+    // Playback counters where the browser has them (else missing).
+    function quality(v) {
+        const q = v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+        return q ? {total: q.totalVideoFrames, dropped: q.droppedVideoFrames} : undefined;
+    }
+
+    function shownMain(el, v) {
+        if (!visible(el)) return;
+        mark('shown');
+        T.size = [v.videoWidth, v.videoHeight];
+        T.q = quality(v);
+        dropLow();
+        sendTiming('shown');
+        const secs = Number(query.get('perf'));
+        if (secs > 0 && !T.perfStarted) { T.perfStarted = true; measure(v, Math.min(secs, 30)); }
+    }
+
+    // ?perf=N (A/B debug, issue #109): N seconds of page frame rate and video
+    // decode/drop counts after the video shows, posted as a second report.
+    function measure(v, secs) {
+        const gaps = [];
+        const q0 = quality(v);
+        let last = performance.now();
+        const end = last + secs * 1000;
+        const tick = now => {
+            gaps.push(now - last);
+            last = now;
+            if (now < end) { requestAnimationFrame(tick); return; }
+            gaps.sort((a, b) => a - b);
+            const at = p => Math.round(gaps[Math.min(gaps.length - 1, Math.floor(gaps.length * p))] * 10) / 10;
+            const q1 = quality(v);
+            const perf = {secs, frames: gaps.length, fps: Math.round(gaps.length / secs * 10) / 10,
+                          p50: at(0.5), p95: at(0.95), max: at(1), long: gaps.filter(g => g > 50).length};
+            if (q0 && q1) perf.video = {frames: q1.total - q0.total, dropped: q1.dropped - q0.dropped};
+            post({cam: T.cam, trial: T.trial, poster: T.poster, why: 'perf', perf});
+        };
+        requestAnimationFrame(tick);
+    }
+
     // Mark .has-frame once the video has presented real frames.  A WebRTC
     // track's first presented frame can be blank, so wait for the second.
     function waitFrame(el) {
         const v = el.video;
         if (!v || el._frameWait || el.classList.contains('has-frame')) return;
         if (!v.requestVideoFrameCallback) {
-            if (v.videoWidth) el.classList.add('has-frame');
+            if (v.videoWidth) shownMain(el, v);
             return;
         }
         el._frameWait = true;
         let seen = 0;
         const check = () => {
-            if (!el._frameWait) return;
+            if (!el._frameWait || !el.isConnected) return;
             if (++seen >= 2 && v.videoWidth) {
                 el._frameWait = false;
-                el.classList.add('has-frame');
-                mark('shown');
-                T.size = [v.videoWidth, v.videoHeight];
-                dropLow();
-                sendTiming('shown');
+                shownMain(el, v);
             }
             else v.requestVideoFrameCallback(check);
         };
@@ -389,12 +447,12 @@ repainting animations stall WebRTC video decode. See README "Display performance
         v.playsInline = true;
         v.addEventListener('playing', () => {
             document.body.dataset.state = 'live';
-            if (!v.requestVideoFrameCallback) { el.classList.add('has-frame'); mark('lowshown'); return; }
+            if (!v.requestVideoFrameCallback) { if (visible(el)) mark('lowshown'); return; }
             let seen = 0;
             const check = () => {
                 if (!el.isConnected) return;
                 if (++seen >= 2 && v.videoWidth) {
-                    el.classList.add('has-frame');
+                    if (!visible(el)) return;
                     mark('lowshown');
                     T.lowSize = [v.videoWidth, v.videoHeight];
                 } else v.requestVideoFrameCallback(check);
