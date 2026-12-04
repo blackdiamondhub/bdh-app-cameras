@@ -289,9 +289,6 @@ def _with_hero(streams):
 
 
 POSTER_W = 640
-# Pop-up first paint: 'blur' (default), 'none' (black); 'sharp' is the old
-# stale still, kept only for the A/B in issue #109.
-POPUP_POSTER_MODES = ('blur', 'none', 'sharp')
 
 
 def _inline_posters(streams):
@@ -308,23 +305,19 @@ def _inline_posters(streams):
                 stream['poster'] = 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
 
 
-def _cached_poster(camera_id, blur=False):
-    """The cached live still as a data URI, else None (and warm it for next time).
+def _cached_poster(camera_id):
+    """The pop-up's blurred stand-in as a data URI, else None (and warm the still).
 
-    Never fetches inline: a doorbell pop-up mustn't wait on Protect. With
-    ``blur`` it's the tiny blurred stand-in (:func:`frames.blurred`) made
-    from that still, never the still itself; None if it can't be made.
+    A tiny blurred copy (:func:`frames.blurred`) of the cached live still,
+    never the still itself (issue #109). Never fetches inline: a doorbell
+    pop-up mustn't wait on Protect. None if the still isn't cached (it's
+    warmed for next time) or can't be blurred.
     """
     key = (camera_id, POSTER_W)
-    if blur:
-        data = frames.live_derived(key, 'blur', frames.blurred)
-        cached = data is not None or frames.live_peek(key) is not None
-    else:
-        data = frames.live_peek(key)
-        cached = data is not None
+    data = frames.live_derived(key, 'blur', frames.blurred)
     if data:
         return 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
-    if cached:
+    if frames.live_peek(key) is not None:
         return None  # cached but the blur failed or is busy: black, no refetch
 
     def warm():
@@ -628,13 +621,12 @@ def popup(request, camera_id):
     if camera is None:
         raise Http404
     _register_streams_with_go2rtc(config.go2rtc_url(), [camera])
-    # The pop-up opens on a blurred stand-in, never a sharp stale still
-    # (issue #109). ?poster=none (black) and ?poster=sharp are for the A/B only.
-    poster_mode = request.GET.get('poster', 'blur')
-    if poster_mode not in POPUP_POSTER_MODES:
-        poster_mode = 'blur'
-    poster = (None if poster_mode == 'none'
-              else _cached_poster(camera_id, blur=poster_mode == 'blur'))
+    # The pop-up opens on a blurred stand-in, never a sharp stale still: in an
+    # A/B on the UC Display the blur cost nothing against black, and the old
+    # sharp still was ~90 ms slower to live video (issue #109). ?poster=none
+    # (black) is for debugging.
+    poster_mode = 'none' if request.GET.get('poster') == 'none' else 'blur'
+    poster = None if poster_mode == 'none' else _cached_poster(camera_id)
     return render(request, 'cameras/popup.html', {
         'camera_id': camera_id,
         # ?aec=0 (timing A/B, issue #98) plays the camera's own stream, no echo canceller.

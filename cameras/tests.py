@@ -4314,12 +4314,11 @@ class PopupPosterTests(PopupPosterAssertions, TestCase):
         self.assertIn('data-poster="none"', html)
         self.assertNoSharpStill(html)
 
-    def test_sharp_is_only_on_request(self):
-        # Experiment only (the A/B in #109); goes once the default is decided.
-        import base64
+    def test_sharp_still_cannot_be_asked_for(self):
+        # ?poster=sharp was the A/B's old behaviour (#109); it's gone.
         html = self.popup('?poster=sharp')
-        self.assertIn(base64.b64encode(self.source).decode(), html)
-        self.assertIn('data-poster="sharp"', html)
+        self.assertNoSharpStill(html, self.source)
+        self.assertIn('data-poster="blur"', html)
 
     def test_bad_still_is_black_never_the_source(self):
         from cameras import frames
