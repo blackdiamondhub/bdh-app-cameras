@@ -1638,6 +1638,10 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         // restarted stream presents frames.
         el.classList.remove('has-frame');
         delete el.dataset.active;
+        // Shown again (tab return), the tile says CONNECTING from its first
+        // paint, not the LIVE it had when it was left (#118 UX).
+        const card = el.closest('.cam-card');
+        if (card && !el.classList.contains('cam-hi')) card.dataset.state = 'connecting';
     }
 
     // Stop all streams in a panel (free bandwidth)

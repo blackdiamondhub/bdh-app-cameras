@@ -1,9 +1,12 @@
 import json
+import threading
 import unittest
+from contextlib import contextmanager
 import urllib.request
 import urllib.parse
 from django.test import SimpleTestCase, TestCase, Client, override_settings, tag
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
+from django.test.testcases import LiveServerThread
 from django.contrib.auth.models import User
 from django.utils.functional import classproperty
 from unittest.mock import ANY, AsyncMock, patch, MagicMock, call
@@ -2246,8 +2249,53 @@ class WebsocketFront:
             await conn.close()
 
 
+_serial = threading.local()
+_SERIAL_LOCK = threading.Lock()
+
+
+def _serial_app(app):
+    """``app``, one request at a time.
+
+    The live server's request threads share the in-memory SQLite connection,
+    and Django's transaction state on it isn't thread-safe: a hub heartbeat's
+    savepoint failing ("SQL statements in progress") while a poster request
+    read the session left it broken for every later test (#118 b20).
+    """
+    def serial(environ, start_response):
+        with _SERIAL_LOCK:
+            _serial.held = True
+            try:
+                return app(environ, start_response)
+            finally:
+                _serial.held = False
+    return serial
+
+
+@contextmanager
+def _serial_released():
+    """Let other requests run while this one waits (a slow fake, say)."""
+    if not getattr(_serial, 'held', False):
+        yield
+        return
+    _SERIAL_LOCK.release()
+    try:
+        yield
+    finally:
+        _SERIAL_LOCK.acquire()
+
+
+class _SerialLiveServerThread(LiveServerThread):
+    def _create_server(self, connections_override=None):
+        server = super()._create_server(connections_override=connections_override)
+        set_app = server.set_app
+        server.set_app = lambda app: set_app(_serial_app(app))
+        return server
+
+
 class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
     """The live server, with the app's websockets (see :class:`WebsocketFront`)."""
+
+    server_thread_class = _SerialLiveServerThread
 
     @classmethod
     def setUpClass(cls):
@@ -3244,13 +3292,23 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             source = 'delete HTMLVideoElement.prototype.requestVideoFrameCallback;\n' + source
         if no_mse:  # WebRTC only: the handoff can't come from the MSE fallback
             source = 'delete window.MediaSource; delete window.ManagedMediaSource;\n' + source
+        # One page script at a time: a second copy's top-level consts would
+        # throw on redeclaration, taking its `before` (a clock shift) with it.
+        if getattr(self, '_page_script', None):
+            self._drop_page_script(self._page_script)
         script = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': source})
-        self.addCleanup(self.driver.execute_cdp_cmd, 'Page.removeScriptToEvaluateOnNewDocument', script)
+        self._page_script = script
+        self.addCleanup(self._drop_page_script, script)
         self.driver.get(f'{self.live_server_url}/cameras/{query}')
         # Last in, first out: leave the page before the patches go, so no
         # late request (the idle prefetch of other tabs' blurs) reaches the
         # live server while the test database is being flushed.
         self.addCleanup(self._quiesce)
+
+    def _drop_page_script(self, script):
+        if getattr(self, '_page_script', None) == script:
+            self.driver.execute_cdp_cmd('Page.removeScriptToEvaluateOnNewDocument', script)
+            self._page_script = None
 
     def _quiesce(self):
         self.driver.delete_all_cookies()  # the site tab cookie
@@ -3368,7 +3426,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         real = frames_mod.live_derive
 
         def slow(*a, **kw):
-            time.sleep(12)  # well after the first frame (WebRTC gives up at 6 s here)
+            with _serial_released():
+                time.sleep(12)  # well after the first frame (WebRTC gives up at 6 s here)
             return real(*a, **kw)
         p = patch('cameras.frames.live_derive', side_effect=slow)
         p.start()
@@ -3393,8 +3452,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         state = """const c = document.querySelector('.cam-card[data-camera-id="door1"]');
             return [c.dataset.state, getComputedStyle(c.querySelector('.cam-status'), '::before').backgroundColor,
                     c.classList.contains('poster-off'), c.querySelector('.cam-poster').naturalWidth];"""
-        self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="0"]').click()
-        self.assertEqual(self.driver.execute_script(state), ['connecting', 'rgb(138, 151, 168)', False, 32])
+        # Click and read in one script: streams restart on the next tick, and
+        # on a fast rig (CI's WebRTC) the tile can be live again before a
+        # second round trip.
+        back = self.driver.execute_script(
+            "document.querySelector('.site-tab[data-site=\"0\"]').click();\n" + state)
+        self.assertEqual(back, ['connecting', 'rgb(138, 151, 168)', False, 32])
         self._until(self.FRAMES + " >= 2", 20)
         self.assertEqual(self.driver.execute_script(state)[0], 'live')
         self.assertTrue(self.driver.execute_script(state)[2])
@@ -3453,27 +3516,34 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         env.start()
         self.addCleanup(env.stop)
         token = trial.mint_load('blur', 600)
-        shift = ("const __pn = performance.now.bind(performance);"
+        shift = ("const __f = window.fetch; window.fetch = (u, o) => { const r = __f(u, o);"
+                 " if (String(u).includes('trial/report')) r.then(x => { window.__trialPost = x.status; },"
+                 " e => { window.__trialPost = String(e); }); return r; };\n"
+                 "const __pn = performance.now.bind(performance);"
                  f"performance.now = () => __pn() + {shift_ms};\n")
         self._page_open(before=shift, query=f'?trial={token}')
         return trial
 
     def _trial_report(self, trial, timeout=40):
         self._until("return !!window.__camTrialSent", timeout)
-        for _ in range(50):
+        for _ in range(150):
             if trial.reports_path().exists():
                 return json.loads(trial.reports_path().read_text().splitlines()[0])
             time.sleep(0.1)
-        self.fail('no report')
+        self.fail('no report: %r' % self.driver.execute_script("return window.__trialPost"))
 
     def test_trial_report_gives_a_late_tile_its_full_window(self):
         # Shifted so the first frame lands at ~17 s, whatever this rig takes
         # to go live (measured first): still before the 20 s cutoff, so the
         # tile must get its full 10 s window.
-        self._page_open()
-        t0 = time.monotonic()
-        self._until(self.FRAMES + " >= 1", 30)
-        took = int((time.monotonic() - t0) * 1000)
+        # The first load also starts go2rtc's producer, so it's slow; time a
+        # second, warm one, like the trial load that follows.
+        took = 0
+        for _ in range(2):
+            t0 = time.monotonic()
+            self._page_open()
+            self._until(self.FRAMES + " >= 1", 30)
+            took = int((time.monotonic() - t0) * 1000)
         trial = self._trial_page(max(0, 17000 - took))
         rep = self._trial_report(trial)
         self.assertEqual(rep['reason'], 'complete')
