@@ -473,6 +473,9 @@ def camera_feed_view(request):
     arm = trial.consume_load(trial_id, {
         'role': 'admin' if admin else 'guest',
         'show_events': show_events,
+        # What this load showed, for the harness's roster and site checks.
+        'site': _site_slug(sites[active_site]['name']) if sites else '',
+        'cams': [s['camera_id'] for s in sites[active_site]['streams'] if s.get('camera_id')] if sites else [],
         'cache': frames.live_state(),
     }) if trial_id else None
     if arm is None:

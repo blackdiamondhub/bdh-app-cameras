@@ -318,7 +318,7 @@ def live_derive(key, name, make, wait=0.0, now=None, since=None):
         left = deadline - time.monotonic()
         if not (_decode_slots.acquire(timeout=left) if left > 0 else _decode_slots.acquire(blocking=False)):
             return None, 'busy'
-        current = False
+        current = expired = False
         _decode_begin()
         try:
             try:
@@ -335,6 +335,11 @@ def live_derive(key, name, make, wait=0.0, now=None, since=None):
                 stats['conversions' if out else 'conversion_failures'] += 1
                 entry = _live.get(key)
                 current = entry is not None and entry[1] is source and epoch == _epoch
+                # Still fresh now, not just when the conversion started: a
+                # still that expired while Pillow ran is never served as ok
+                # (PR #122 review 2, item 2).
+                expired = current and not _fresh(entry, time.monotonic() if now is None else now)
+                current = current and not expired
                 if current and out:
                     _derived[(key, name)] = (source, out)
                     while len(_derived) > DERIVED_MAX_ENTRIES:
@@ -348,6 +353,8 @@ def live_derive(key, name, make, wait=0.0, now=None, since=None):
         finally:
             _decode_slots.release()
             _decode_end()
+        if expired:
+            return None, 'missing'
         if not current:
             return None, 'busy'  # the still changed or was dropped meanwhile
         return (out, 'ok') if out else (None, 'failed')

@@ -3519,6 +3519,69 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         mean, spread = self._poster_pixels()
         self.assertGreater(spread, 10, 'a blur of real video, not a blank frame')
 
+    def test_webrtc_drop_keeps_its_blur_through_a_slow_reopen_and_a_watchdog_stop(self):
+        """WebRTC only (PR #122 review 2, item 1): the peer connection fails,
+        go2rtc's reopen comes late and its video never arrives, and the
+        watchdog stops the player. Through that whole gap the poster is the
+        blur taken before the close: never retaken from the ended source,
+        never handed off by the old source's frames, tile RECONNECTING."""
+        self._page_open(no_mse=True)
+        self._until(self.FRAMES + " >= 1", 30)
+        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 10)
+        n = len(self._tile_events())
+        transport = self.driver.execute_script("""
+            const c = document.querySelector('.cam-card[data-camera-id="door1"]');
+            const el = c.querySelector('video-stream');
+            window.__gap = () => {
+                const img = c.querySelector('.cam-poster');
+                return [img.dataset.kind, img.getAttribute('src'), c.dataset.state,
+                        c.classList.contains('poster-off'), el.classList.contains('has-frame')];
+            };
+            // The watchdog's stop: read the gap right after restartStream
+            // returns (its retry waits 1 s), then let video through again.
+            const w = console.warn;
+            console.warn = function (m) {
+                if (String(m).includes('restart #')) {
+                    __tile.events.push(['restart', 0, String(m)]);
+                    setTimeout(() => { __tile.atStop = __gap(); delete el.onpcvideo; }, 0);
+                }
+                return w.apply(this, arguments);
+            };
+            if (!el.pc) return 'not-webrtc';
+            el.onconnect = function () { window.__held = () => { delete el.onconnect; el.onconnect(); }; return false; };
+            el.pc.close(); el.pcState = WebSocket.CLOSED; el.pc = null; el.onconnect();
+            return 'webrtc';""")
+        self.assertEqual(transport, 'webrtc')
+        a = self.driver.execute_script("return __gap()")
+        self.assertEqual(a[0], 'capture')
+        self.assertTrue(a[1].startswith('data:image/jpeg'))
+        self.assertEqual(a[2:], ['reconnecting', False, False])
+        self.assertGreater(self._poster_pixels()[1], 10, 'a blur of real video, not a blank frame')
+        # The delayed reopen: the socket and a new peer connection come up,
+        # but its video never reaches the <video>.
+        time.sleep(2)
+        self.driver.execute_script("""
+            document.querySelector('.cam-card[data-camera-id="door1"] video-stream').onpcvideo = () => {};
+            __held();""")
+        self._until("""return !!document.querySelector('.cam-card[data-camera-id="door1"] video-stream').pc""", 10)
+        time.sleep(1)
+        self.assertEqual(self.driver.execute_script("return __gap()"), a)
+        # The watchdog gives up on it (no frame within START_GRACE) and stops the player.
+        self._until("return !!__tile.atStop", 40)
+        b = self.driver.execute_script("return __tile.atStop")
+        self.assertEqual(b[:2], a[:2], 'the stop kept the blur taken before the close')
+        self.assertEqual(b[2:], ['reconnecting', False, False])
+        # Video back: the restart's stream hands off as usual.
+        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'frame')", 40)
+        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 10)
+        ev = self._tile_events()[n:]
+        names = [e[0] for e in ev]
+        first = names.index('frame')
+        self.assertEqual(names.count('src:capture'), 1, ev)
+        self.assertLess(names.index('src:capture'), first, ev)
+        self.assertLess(names.index('restart'), first, ev)
+        self.assertNotIn('off', names[:first], ev)
+        self.assertNotIn('state:connecting', names[:names.index('state:live')], ev)
     def _fs_streams(self):
         """door1 with a high-res stream (p122_hi) over its grid one (p122_hi_low)."""
         for name in ('p122_hi', 'p122_hi_low'):
@@ -3667,6 +3730,11 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertGreater(tile['total'], 0)
         self.assertEqual((rep['arm'], tile['poster'], tile['poster_w']), ('blur', 'inline', 32))
         self.assertTrue(rep['framed'] is False)
+        # What the harness pins the run on (PR #122 review 2, item 5).
+        self.assertIs(rep['filtered'], False)
+        self.assertEqual(rep['load']['cams'], [tile['cam']])
+        self.assertEqual(rep['load']['role'], 'admin')
+        self.assertTrue(rep['load']['site'])
 
     def _trial_unobserved(self, before):
         trial = self._trial_page_before(before)
@@ -3715,6 +3783,110 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertEqual(rep['reason'], 'pagehide')
         self.assertFalse(rep['tiles'][0]['complete'])
         self.assertLess(rep['tiles'][0]['window_ms'], 10000)
+
+    # The reporter itself, on detached tiles with scripted counters and its
+    # own clock (PR #122 review 2, item 3).
+    REPORTER = """
+        const mk = (cam) => {
+            const card = document.createElement('div');
+            card.className = 'cam-card';
+            card.dataset.cameraId = cam;
+            card.innerHTML = '<video-stream data-active="true"><video></video></video-stream>';
+            const v = card.querySelector('video');
+            v.q = {totalVideoFrames: 0, droppedVideoFrames: 0};
+            v.getVideoPlaybackQuality = () => Object.assign({}, v.q);
+            return card;
+        };
+        window.__T = 0;
+        window.__sent = [];
+        window.__cards = {a: mk('a'), b: mk('b')};
+        window.__rep = __camTrialReporter([__cards.a, __cards.b], () => __T, b => __sent.push(b));
+        window.__q = (cam, t, d) => { const v = __cards[cam].querySelector('video'); v.q = {totalVideoFrames: t, droppedVideoFrames: d}; };
+        window.__at = (ms) => { __T = ms; return __rep.tick(); };
+    """
+
+    def _reporter(self, steps):
+        self._page_open()
+        self._until("return !!window.__camTrialReporter", 10)
+        return self.driver.execute_script(self.REPORTER + steps)
+
+    def test_reporter_freezes_each_tiles_first_frame_cutoff(self):
+        """Tile a shows at 12 s, so its window keeps the report open to 22 s;
+        tile b's first frame at 21 s comes after its own 20 s cutoff, so b
+        stays no_frame instead of starting a window of its own."""
+        out = self._reporter("""
+            __at(12000); __rep.shown(__cards.a);
+            __q('a', 100, 0); __at(18000);
+            const before = __at(20500);          // a's window is still open
+            __T = 21000; __rep.shown(__cards.b);  // b's first frame, too late
+            __q('a', 300, 2);
+            const done = __at(22000);
+            __rep.send('complete');
+            return [before, done, __sent[0]];""")
+        before, done, body = out
+        a, b = body['tiles']
+        self.assertFalse(before)
+        self.assertTrue(done)
+        self.assertIsNone(b['first_ms'])
+        self.assertEqual(b['unobserved'], 'no_frame')
+        self.assertFalse(b['complete'])
+        self.assertEqual((a['first_ms'], a['window_ms'], a['total'], a['dropped']), (12000, 10000, 300, 2))
+        self.assertTrue(a['complete'])
+        self.assertIsNone(body['all_live_ms'])
+
+    def test_reporter_reads_counters_before_a_source_change_and_flags_resets(self):
+        out = self._reporter("""
+            __at(1000); __rep.shown(__cards.a); __rep.shown(__cards.b);
+            // a: the source changes (its hook reads first), then counters reset.
+            __q('a', 90, 3); __rep.source(__cards.a); __q('a', 10, 0);
+            // b: counters reset with no warning; what came after the last read is lost.
+            __q('b', 60, 1); __at(4000); __q('b', 5, 0);
+            __q('a', 40, 1); __q('b', 30, 0); __at(11500);
+            __rep.send('complete');
+            return __sent[0].tiles;""")
+        a, b = out
+        self.assertEqual((a['total'], a['dropped']), (90 + 40, 3 + 1))
+        self.assertEqual(a['unobserved'], 'replaced')
+        self.assertEqual(b['unobserved'], 'replaced')
+        self.assertFalse(a['complete'] or b['complete'])
+        self.assertEqual((b['total'], b['dropped']), (60 + 30, 1))
+
+    def test_reporter_reads_counters_one_last_time_on_pagehide(self):
+        out = self._reporter("""
+            __at(1000); __rep.shown(__cards.a);
+            __q('a', 100, 0); __at(3000);
+            __q('a', 180, 7); __T = 4000;
+            __rep.send('pagehide');
+            return __sent[0].tiles[0];""")
+        self.assertEqual((out['total'], out['dropped'], out['window_ms']), (180, 7, 3000))
+        self.assertEqual(out['unobserved'], 'short')
+        self.assertFalse(out['complete'])
+
+    def test_reporter_counts_black_until_the_poster_is_visible(self):
+        """gap_ms: the poster counts once it is actually visible (loaded and
+        not faded out), not when its image is ready; else the first frame."""
+        out = self._reporter("""
+            const img = document.createElement('img');
+            img.className = 'cam-poster';
+            img.style.opacity = '0';
+            img.style.transition = 'none';
+            img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+            __cards.a.appendChild(img);
+            document.body.appendChild(__cards.a);
+            __cards.a.style.display = 'block';
+            return new Promise(done => img.decode().then(() => {
+                const r = __camTrialReporter([__cards.a, __cards.b], () => __T, b => __sent.push(b));
+                r.paint(300);                    // loaded but transparent
+                img.style.opacity = '1';
+                r.paint(700);                    // now it shows
+                __T = 900; r.shown(__cards.a);
+                __T = 1500; r.shown(__cards.b);  // b: no poster, black until its frame
+                __cards.a.remove();
+                done(r.send('deadline').tiles);
+            }));""")
+        a, b = out
+        self.assertEqual((a['poster_ms'], a['gap_ms']), (700, 700))
+        self.assertEqual((b['poster_ms'], b['gap_ms']), (None, 1500))
 
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
@@ -5123,6 +5295,21 @@ class LiveDerivedTests(SimpleTestCase):
             return b"blur:" + data
         self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', evicted), (None, 'busy'))
         self.assertEqual(frames_mod._derived, {})
+
+    def test_a_still_that_expires_while_converting_is_not_served(self):
+        """Freshness is checked again at publication (PR #122 review 2, item 2):
+        the entry is the same still, but it aged past LIVE_MAX_AGE meanwhile."""
+        import time
+        frames_mod._live[self.KEY] = [time.monotonic(), b"one", 0, time.time()]
+
+        def ages(data):
+            with frames_mod._live_lock:
+                frames_mod._live[self.KEY][0] -= frames_mod.LIVE_MAX_AGE + 1
+            return b"blur:" + data
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', ages), (None, 'missing'))
+        self.assertEqual(frames_mod._derived, {})
+        self.assertEqual(frames_mod._negative, {})
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make), (None, 'missing'))
 
     def test_window_is_checked_against_the_entry_served(self):
         import time
@@ -7336,6 +7523,49 @@ class LiveBlurConcurrencyTests(SimpleTestCase):
         self.assertEqual(self.fetches, [("pub", 640)])
         self.assertEqual(frames_mod.stats["conversions"] - before, 1)
 
+    def test_fallback_popup_and_warmer_overlap_fetch_and_convert_once(self):
+        """The Cameras page fallback, a doorbell pop-up and the warmer all ask
+        for the same cold still at once (PR #122 review 2, item 2): still one
+        Protect fetch and one conversion, and every fallback gets the blur."""
+        from django.test import RequestFactory
+        factory = RequestFactory()
+        before = frames_mod.stats["conversions"]
+        go = threading.Barrier(self.N)
+        results, popups = [], []
+
+        def fallback():
+            request = factory.get("/cameras/snapshot/pub/?live=blur")
+            go.wait(5)
+            resp = views_mod.snapshot(request, "pub")
+            with self.lock:
+                results.append((resp.status_code, resp.get("X-Poster"), resp.content))
+
+        def popup():
+            go.wait(5)
+            got = views_mod._cached_poster("pub")
+            with self.lock:
+                popups.append(got)
+
+        def warmer():
+            go.wait(5)
+            frames_mod.live_warm(("pub", views_mod.POSTER_W), views_mod._fetch_live)
+        kinds = [fallback, popup, warmer, fallback, popup, warmer, fallback, fallback]
+        self.assertEqual(len(kinds), self.N)
+        threads = [threading.Thread(target=k) for k in kinds]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        self.assertEqual(len(results), 4)
+        self.assertEqual({r[:2] for r in results}, {(200, "ok")})
+        self.assertEqual(len({r[2] for r in results}), 1)
+        self.assertEqual(popups, [None, None])  # cold: black, never waits
+        # A pop-up after the fetch gets the same blur, without converting again.
+        self.assertEqual(views_mod._cached_poster("pub"),
+                         "data:image/jpeg;base64," + __import__("base64").b64encode(results[0][2]).decode())
+        self.assertEqual(self.fetches, [("pub", 640)])
+        self.assertEqual(frames_mod.stats["conversions"] - before, 1)
+
 
 class LiveCacheBoundsTests(SimpleTestCase):
     """One fetch and one conversion per still however many ask, and every
@@ -7735,6 +7965,45 @@ class TrialTests(TestCase):
             self.assertEqual(resp.status_code, 400, literal)
         # Refused bodies don't use up the load's one report.
         self.assertEqual(self.report(token).status_code, 200)
+
+    def test_huge_integers_are_clamped_not_a_server_error(self):
+        """A JSON integer too big for float() (math.isfinite raised
+        OverflowError -> 500) is clamped as an integer; one too long for
+        Python's int parser is a 400 (PR #122 review 2, item 6)."""
+        clean = self.trial.clean_report
+        huge = 10 ** 400
+        out = clean({"ttfb_ms": huge, "tiles": [{"first_ms": huge, "dropped": -huge, "total": huge}]})
+        tile = out["tiles"][0]
+        self.assertEqual((out["ttfb_ms"], tile["first_ms"], tile["dropped"]),
+                         (self.trial.MS_MAX, self.trial.MS_MAX, 0))
+        self.assertEqual(tile["total"], self.trial.FRAMES_MAX)
+        self.assertIsInstance(tile["first_ms"], int)
+        token = self.trial.mint_load("blur", 600)
+        self.client.get(f"/cameras/?trial={token}")
+        too_long = '{"trial": "%s", "tiles": [], "ttfb_ms": 1%s}' % (token, "0" * 5000)
+        resp = self.client.post("/cameras/trial/report/", too_long, content_type="application/json")
+        self.assertEqual(resp.status_code, 400)
+        body = ('{"trial": "%s", "reason": "complete", "ttfb_ms": 1%s, "tiles": [{"cam": "pub",'
+                ' "first_ms": 1%s, "window_ms": 10000, "dropped": 0, "total": 300, "complete": true}]}'
+                % (token, "0" * 400, "0" * 400))
+        resp = self.client.post("/cameras/trial/report/", body, content_type="application/json")
+        self.assertEqual(resp.status_code, 200)
+        rec = json.loads(self.trial.reports_path().read_text().splitlines()[-1])
+        self.assertEqual(rec["ttfb_ms"], self.trial.MS_MAX)
+
+    def test_filtered_is_kept_only_as_a_bool_and_loads_record_their_cameras(self):
+        clean = self.trial.clean_report
+        self.assertIs(clean({"tiles": [], "filtered": False})["filtered"], False)
+        self.assertIs(clean({"tiles": [], "filtered": True})["filtered"], True)
+        for bad in (None, 0, "no", [False]):
+            self.assertIsNone(clean({"tiles": [], "filtered": bad})["filtered"], bad)
+        self.assertIsNone(clean({"tiles": []})["filtered"])
+        token = self.trial.mint_load("blur", 600)
+        self.client.get(f"/cameras/?trial={token}")
+        arm, info = self.trial.consume_report(token)
+        self.assertEqual(arm, "blur")
+        self.assertEqual(sorted(info), ["cache", "cams", "role", "show_events", "site"])
+        self.assertTrue(all(isinstance(c, str) and c for c in info["cams"]))
 
     def test_unobserved_windows_are_incomplete(self):
         base = {"first_ms": 900, "window_ms": 10000, "dropped": 0, "total": 300, "complete": True}

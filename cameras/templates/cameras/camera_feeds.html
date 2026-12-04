@@ -782,10 +782,12 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     // stop) gets a fresh token; callbacks registered under an older one do
     // nothing.
     function newAttempt(el) {
+        const card = el.closest && el.closest('.cam-card');
+        // The A/B reporter reads this player's counters before they reset.
+        if (card && window.__camTrialSource && el._att) window.__camTrialSource(card);
         el._att = {};
         el._frameWait = false;
         el._frameCbs = [];
-        const card = el.closest && el.closest('.cam-card');
         if (card) tileOf(card).attempts++;
         unshown(el);
     }
@@ -943,30 +945,27 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     // over the 10 s from that frame, summed across player swaps. Sent once
     // every tile has its full window or passed the 20 s first-frame cutoff
     // without a frame; at the latest at 31 s, marked incomplete.
-    // A window that couldn't be fully observed is incomplete whatever its
-    // counts (PR #122 review, item 1): the page was hidden during it, a
-    // player had no counters, or its source was replaced mid-window (frames
-    // between the last sample and the reset are lost).
-    const TRIAL_ID = '{{ trial_id|escapejs }}';
-    if (TRIAL_ID) (() => {
-        const FIRST_CUTOFF = 20000, WINDOW = 10000, HARD = 31000;
+    // Each tile's outcome is its own (PR #122 review 2, item 3): a tile with
+    // no frame by 20 s is no_frame for good, even if another tile keeps the
+    // report open and its first frame comes later. A window that couldn't be
+    // fully observed is incomplete whatever its counts: the page was hidden
+    // during it, a player had no counters, its source was replaced or its
+    // counters reset mid-window. Counters are read once more before a
+    // player's source changes and before the report goes (pagehide
+    // included), so drops up to that point are kept.
+    // Also per tile: when it first showed anything, the poster (once it is
+    // actually visible: loaded, not faded out, not under poster-off) or a
+    // frame; the time before that is black (gap_ms).
+    // Built by a factory so tests can drive it with their own clock.
+    function trialReporter(cards, now, post) {
+        const FIRST_CUTOFF = 20000, WINDOW = 10000;
         const recs = new Map();
-        const panel = document.querySelector('.site-panel.active');
-        (panel ? [...panel.querySelectorAll('.cam-card')] : []).forEach(card => {
+        cards.forEach(card => {
             if (!card.querySelector('video-stream')) return;
-            const img = card.querySelector('.cam-poster');
-            const rec = { card, cam: card.dataset.cameraId || card.dataset.name || '', first: null,
-                          win: 0, dropped: 0, total: 0, prev: new Map(),
-                          img, posterMs: null, unobserved: '', att0: 0 };
-            if (img) {
-                // Poster paint: the first animation frame after it has pixels.
-                const mark = () => requestAnimationFrame(() => {
-                    if (rec.posterMs == null && img.naturalWidth) rec.posterMs = performance.now();
-                });
-                if (img.complete) mark();
-                img.addEventListener('load', mark);
-            }
-            recs.set(card, rec);
+            recs.set(card, { card, cam: card.dataset.cameraId || card.dataset.name || '', first: null,
+                             cutoff: false, win: 0, dropped: 0, total: 0, prev: new Map(),
+                             img: card.querySelector('.cam-poster'), posterMs: null, posterW: 0,
+                             unobserved: '', att0: 0 });
         });
         const quality = v => v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
         const flag = (rec, why) => { if (!rec.unobserved) rec.unobserved = why; };
@@ -974,13 +973,19 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         const sample = (rec, base) => {
             rec.card.querySelectorAll('video-stream video').forEach(v => {
                 const q = quality(v);
-                if (!q) { if (v.closest('video-stream[data-active]')) flag(rec, 'no_counters'); return; }
+                if (!q) { if (base || v.closest('video-stream[data-active]')) flag(rec, 'no_counters'); return; }
                 const p = rec.prev.get(v);
                 if (!base && p) {
-                    // A counter that went down was reset by a new source.
-                    const from = q.totalVideoFrames < p.t ? { t: 0, d: 0 } : p;
-                    rec.total += q.totalVideoFrames - from.t;
-                    rec.dropped += Math.max(0, q.droppedVideoFrames - from.d);
+                    if (q.totalVideoFrames < p.t || q.droppedVideoFrames < p.d) {
+                        // Reset by a new source: whatever it counted after
+                        // the last read is lost.
+                        flag(rec, 'replaced');
+                        rec.total += q.totalVideoFrames;
+                        rec.dropped += q.droppedVideoFrames;
+                    } else {
+                        rec.total += q.totalVideoFrames - p.t;
+                        rec.dropped += q.droppedVideoFrames - p.d;
+                    }
                 } else if (!base && !p) {
                     rec.total += q.totalVideoFrames;
                     rec.dropped += q.droppedVideoFrames;
@@ -988,23 +993,117 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 rec.prev.set(v, { t: q.totalVideoFrames, d: q.droppedVideoFrames });
             });
         };
-        window.__camTrialShown = card => {
-            const rec = recs.get(card);
-            if (!rec || rec.first != null) return;
-            rec.first = performance.now();
-            rec.posterW = (card.querySelector('.cam-poster') || {}).naturalWidth || 0;
-            rec.att0 = tileOf(card).attempts;
-            if (document.hidden) flag(rec, 'hidden');
-            sample(rec, true);  // the window starts here
+        const advance = (rec, t) => {
+            if (tileOf(rec.card).attempts !== rec.att0) flag(rec, 'replaced');
+            sample(rec, false);
+            rec.win = t - rec.first;
         };
-        document.addEventListener('visibilitychange', () => {
-            if (document.hidden) recs.forEach(r => { if (inWindow(r)) flag(r, 'hidden'); });
-        });
-        // Main thread: animation frames and long gaps between them, from the
-        // first tile's frame until the report goes.
+        const visible = rec => {
+            const img = rec.img;
+            return !!img && img.isConnected && img.naturalWidth > 0 && !!img.getAttribute('src')
+                && !rec.card.classList.contains('poster-off')
+                && parseFloat(getComputedStyle(img).opacity) > 0;
+        };
+        let sent = false;
+        return {
+            recs,
+            inWindow: () => [...recs.values()].some(inWindow),
+            shown(card) {
+                const rec = recs.get(card);
+                if (!rec || rec.first != null || rec.cutoff) return;
+                const t = now();
+                if (t > FIRST_CUTOFF) { rec.cutoff = true; return; }
+                rec.first = t;
+                rec.posterW = (card.querySelector('.cam-poster') || {}).naturalWidth || 0;
+                rec.att0 = tileOf(card).attempts;
+                if (document.hidden) flag(rec, 'hidden');
+                sample(rec, true);  // the window starts here
+            },
+            // Before a player's source changes (its counters may reset).
+            source(card) {
+                const rec = recs.get(card);
+                if (!rec || !inWindow(rec)) return;
+                sample(rec, false);
+                flag(rec, 'replaced');
+            },
+            hidden() { recs.forEach(r => { if (inWindow(r)) flag(r, 'hidden'); }); },
+            // Each animation frame: when the poster first became visible.
+            paint(t) {
+                recs.forEach(r => { if (r.posterMs == null && r.first == null && visible(r)) r.posterMs = t; });
+            },
+            tick() {
+                const t = now();
+                let done = true;
+                recs.forEach(r => {
+                    if (r.first == null) {
+                        if (t <= FIRST_CUTOFF) done = false;
+                        else r.cutoff = true;
+                        return;
+                    }
+                    if (r.win >= WINDOW) return;
+                    if (document.hidden) flag(r, 'hidden');
+                    advance(r, t);
+                    if (r.win < WINDOW) done = false;
+                });
+                return done;
+            },
+            send(reason, extra) {
+                if (sent) return null;
+                sent = true;
+                const t = now();
+                const tiles = [...recs.values()].map(r => {
+                    if (inWindow(r)) advance(r, t);  // a last read: pagehide or the deadline
+                    const p = tileOf(r.card).lastShown;
+                    if (r.first == null) flag(r, 'no_frame');
+                    else if (r.win < WINDOW) flag(r, 'short');
+                    const seen = [r.posterMs, r.first].filter(x => x != null);
+                    return {
+                        cam: r.cam,
+                        first_ms: r.first, window_ms: r.first == null ? 0 : Math.min(r.win, WINDOW),
+                        dropped: r.dropped, total: r.total, unobserved: r.unobserved,
+                        complete: r.first != null && r.win >= WINDOW && !r.unobserved,
+                        transport: !p ? '' : (p.pc ? 'webrtc' : 'mse'),
+                        poster: r.img ? (r.img.dataset.kind || 'inline') : 'none',
+                        poster_ms: r.posterMs, poster_w: r.posterW || 0,
+                        gap_ms: seen.length ? Math.min(...seen) : null,
+                    };
+                });
+                const firsts = tiles.map(x => x.first_ms);
+                const body = Object.assign({
+                    reason, tiles, sent_ms: t,
+                    all_live_ms: firsts.every(x => x != null) ? Math.max(...firsts) : null,
+                }, extra || {});
+                post(body);
+                return body;
+            },
+        };
+    }
+    window.__camTrialReporter = trialReporter;  // for the tests
+
+    const TRIAL_ID = '{{ trial_id|escapejs }}';
+    if (TRIAL_ID) (() => {
+        const HARD = 31000;
+        const panel = document.querySelector('.site-panel.active');
+        const rep = trialReporter(panel ? [...panel.querySelectorAll('.cam-card')] : [],
+            () => performance.now(),
+            body => {
+                fetch('{% url "camera_trial_report" %}', {
+                    method: 'POST', keepalive: true,
+                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+                    body: JSON.stringify(body),
+                }).catch(() => {});
+                window.__camTrialSent = body.reason;
+            });
+        window.__camTrialShown = card => rep.shown(card);
+        window.__camTrialSource = card => rep.source(card);
+        document.addEventListener('visibilitychange', () => { if (document.hidden) rep.hidden(); });
+        // Main thread: animation frames and long gaps between them, while a
+        // tile's window is open; and when each poster became visible.
         const raf = { n: 0, long: 0, max: 0, last: null };
+        let sent = false;
         const rafTick = t => {
-            if (raf.last != null && [...recs.values()].some(inWindow)) {
+            rep.paint(t);
+            if (raf.last != null && rep.inWindow()) {
                 const gap = t - raf.last;
                 raf.n++;
                 if (gap > 50) raf.long++;
@@ -1014,54 +1113,22 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             if (!sent) requestAnimationFrame(rafTick);
         };
         requestAnimationFrame(rafTick);
-        let sent = false;
         const send = reason => {
             if (sent) return;
             sent = true;
             clearInterval(tid);
             const nav = performance.getEntriesByType('navigation')[0] || {};
-            const tiles = [...recs.values()].map(r => {
-                const p = tileOf(r.card).lastShown;
-                if (r.first == null) flag(r, 'no_frame');
-                else if (r.win < WINDOW) flag(r, 'short');
-                return {
-                    cam: r.cam,
-                    first_ms: r.first, window_ms: r.first == null ? 0 : Math.min(r.win, WINDOW),
-                    dropped: r.dropped, total: r.total, unobserved: r.unobserved,
-                    complete: r.first != null && r.win >= WINDOW && !r.unobserved,
-                    transport: !p ? '' : (p.pc ? 'webrtc' : 'mse'),
-                    poster: r.img ? (r.img.dataset.kind || 'inline') : 'none',
-                    poster_ms: r.posterMs, poster_w: r.posterW || 0,
-                };
+            rep.send(reason, {
+                trial: TRIAL_ID, framed: window.top !== window,
+                // Persisted ?streams= / ?only= test filters hide tiles: the harness refuses those loads.
+                filtered: window.__camMaxStreams != null || !!window.__camOnlyStreams,
+                ttfb_ms: nav.responseStart, html_bytes: nav.decodedBodySize,
+                raf_frames: raf.n, raf_long: raf.long, raf_max_ms: raf.max,
             });
-            const firsts = tiles.map(t => t.first_ms);
-            fetch('{% url "camera_trial_report" %}', {
-                method: 'POST', keepalive: true,
-                headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
-                body: JSON.stringify({
-                    trial: TRIAL_ID, reason, framed: window.top !== window,
-                    ttfb_ms: nav.responseStart, html_bytes: nav.decodedBodySize,
-                    all_live_ms: firsts.every(f => f != null) ? Math.max(...firsts) : null,
-                    sent_ms: performance.now(), tiles,
-                    raf_frames: raf.n, raf_long: raf.long, raf_max_ms: raf.max,
-                }),
-            }).catch(() => {});
-            window.__camTrialSent = reason;
         };
         const tid = setInterval(() => {
-            const now = performance.now();
-            let done = true;
-            recs.forEach(r => {
-                if (r.first == null) { if (now < FIRST_CUTOFF) done = false; return; }
-                if (r.win >= WINDOW) return;
-                if (document.hidden) flag(r, 'hidden');
-                if (tileOf(r.card).attempts !== r.att0) flag(r, 'replaced');
-                sample(r, false);
-                r.win = now - r.first;
-                if (r.win < WINDOW) done = false;
-            });
-            if (done) send('complete');
-            else if (now >= HARD) send('deadline');
+            if (rep.tick()) send('complete');
+            else if (performance.now() >= HARD) send('deadline');
         }, 250);
         window.addEventListener('pagehide', () => send('pagehide'));
     })();
@@ -1091,6 +1158,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             card.dataset.state = state;
         };
         const live = () => {
+            if (el._att && el._att.dropped) return;  // the old source's queued events
             waitFrame(el, () => { if (hi && el.dataset.active) revealHigh(el); });
             if (hi) {
                 if (!el.dataset.active) return;
@@ -1166,6 +1234,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     function waitFrame(el, cb) {
         const v = el.video;
         if (!v) return;
+        // A dropped source (see dropSource) shows nothing until the next one.
+        if (el._att && el._att.dropped) return;
         if (el.classList.contains('has-frame')) { if (cb) cb(); return; }
         if (cb) (el._frameCbs = el._frameCbs || []).push(cb);
         if (el._frameWait) return;
@@ -1659,27 +1729,14 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         el._hooked = true;
         const onopen = el.onopen, onclose = el.onclose;
         el.onopen = function () {
-            const card = el.closest('.cam-card');
-            const again = (el._opens = (el._opens || 0) + 1) > 1;  // not startStream's own open
-            if (el.dataset.active && card && card._tile && card._tile.displayed.has(el)) {
-                // Already taken when the socket or peer connection dropped;
-                // the frame may be gone by now, so never replace it here.
-                if (!el._capHeld) capturePoster(el);
-                if (again) markReconnecting(card, el);
-            }
-            el._capHeld = false;
+            // Not startStream's own open: a reconnect whose drop we didn't see.
+            if ((el._opens = (el._opens || 0) + 1) > 1) dropSource(el);
             const r = onopen.apply(this, arguments);
             hookPeer(el);
             return r;
         };
         el.onclose = function () {
-            const card = el.closest('.cam-card');
-            if (card && el.dataset.active && el.wsState !== WebSocket.CLOSED
-                    && card._tile && card._tile.displayed.has(el)) {
-                capturePoster(el);
-                el._capHeld = true;
-                markReconnecting(card, el);
-            }
+            if (el.wsState !== WebSocket.CLOSED) dropSource(el);
             return onclose.apply(this, arguments);
         };
     }
@@ -1693,17 +1750,28 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         pc._hooked = true;
         const close = pc.close;
         pc.close = function () {
-            const card = el.closest('.cam-card');
-            if (el.pc === pc && el.pcState === WebSocket.OPEN && el.dataset.active
-                    && card && card._tile && card._tile.displayed.has(el)) {
-                capturePoster(el);
-                el._capHeld = true;
-                markReconnecting(card, el);
-            }
+            if (el.pc === pc && el.pcState === WebSocket.OPEN) dropSource(el);
             return close.apply(this, arguments);
         };
     }
-    function markReconnecting(card, el) {
+    // The displayed player lost its source (go2rtc's own reconnect): blur
+    // the frame on screen now, while it still exists, then treat the player
+    // as showing nothing until its next source presents a frame. The player
+    // leaves the tile's displayed set, so a watchdog stop or 'emptied' in
+    // the gap finds nothing to recapture and the blur taken here stays; its
+    // attempt is marked dropped, so queued media events and frame callbacks
+    // from the old source neither hand off the poster nor say LIVE
+    // (PR #122 review 2, item 1). The next source's 'emptied' starts a clean
+    // attempt.
+    function dropSource(el) {
+        const card = el.closest('.cam-card');
+        if (!card || !el.dataset.active || !card._tile || !card._tile.displayed.has(el)) return;
+        capturePoster(el);
+        newAttempt(el);
+        el._att.dropped = true;
+        el.classList.remove('has-frame');
+        markReconnecting(card, el);
+    }    function markReconnecting(card, el) {
         card._reconnecting = true;
         if (card.classList.contains('hi-live') === el.classList.contains('cam-hi')) {
             card.dataset.state = 'reconnecting';

@@ -224,7 +224,7 @@ MAX_REPORT_BYTES = 8 * 1024
 MAX_TILES = 32
 MS_MAX = 60_000
 FRAMES_MAX = 10_000
-_TILE_MS = ('first_ms', 'window_ms', 'poster_ms')
+_TILE_MS = ('first_ms', 'window_ms', 'poster_ms', 'gap_ms')
 _TILE_FRAMES = ('dropped', 'total', 'poster_w')
 _TILE_ENUM = {'transport': ('webrtc', 'mse', 'hls', 'mjpeg', ''),
               'poster': ('inline', 'fallback', 'none', 'busy', 'failed', ''),
@@ -235,7 +235,13 @@ _TOP_MS = ('ttfb_ms', 'all_live_ms', 'sent_ms', 'raf_frames', 'raf_long', 'raf_m
 
 
 def _num(value, top):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    """value clamped to 0..top, or None. Integers are clamped as integers:
+    a huge JSON integer would overflow float() (PR #122 review 2, item 6)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return max(0, min(top, value))
+    if not isinstance(value, float) or not math.isfinite(value):
         return None
     return max(0, min(top, round(value)))
 
@@ -256,6 +262,8 @@ def clean_report(raw):
     out = {k: _num(raw.get(k), MS_MAX) for k in _TOP_MS}
     out['html_bytes'] = _num(raw.get('html_bytes'), 10_000_000)
     out['framed'] = raw.get('framed') is True
+    # Whether stored test filters (?streams= / ?only=) hid tiles; None if not said.
+    out['filtered'] = raw.get('filtered') if isinstance(raw.get('filtered'), bool) else None
     out['reason'] = raw.get('reason') if raw.get('reason') in ('complete', 'deadline', 'pagehide') else ''
     tiles = []
     for t in raw['tiles'][:MAX_TILES]:
