@@ -2999,11 +2999,14 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     # goes, when a player first shows video, and any poster that comes back.
     POSTER_WATCH = """
         window.__poster = {events: []};
-        const log = what => __poster.events.push([what, Math.round(performance.now())]);
+        // Each event's observer batch: changes made in one task arrive together.
+        let batch = 0;
+        const log = what => __poster.events.push([what, batch]);
         document.addEventListener('DOMContentLoaded', () => {
             __poster.atLoad = !!document.querySelector('img.poster');
         });
         new MutationObserver(list => {
+            batch += 1;
             for (const m of list) {
                 if (m.type === 'attributes' && m.target.matches('video-stream') &&
                         m.target.classList.contains('has-frame') &&
