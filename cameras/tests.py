@@ -2576,13 +2576,14 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         };
     """
 
-    def _patch_talk_cams(self, bridge=True, mic_only=False):
+    def _patch_talk_cams(self, bridge=True, mic_only=False, **cam_extra):
         """One two-way (or mic-only) camera door1 on test_cam."""
         talkback = {'url': 'rtp://192.168.1.135:7004', 'codec': 'opus', 'rate': 24000}
         cam = {'name': 'Front Door', 'stream_name': 'test_cam', 'rtsp_url': 'rtsps://x',
                'rtsp_url_low': '', 'camera_id': 'door1', 'is_ptz': False, 'ptz_presets': 0,
                'has_mic': True, 'has_speaker': not mic_only,
                'talkback': None if mic_only else talkback}
+        cam.update(cam_extra)
         cams = [{'name': 'Test Site', 'host': '192.168.10.1', 'cameras': [cam]}]
         for p in (
             patch('cameras.config.protect_sites', return_value=[{'name': 'Test Site'}]),
@@ -3006,8 +3007,10 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             for (const m of list) {
                 if (m.type === 'attributes' && m.target.matches('video-stream') &&
                         m.target.classList.contains('has-frame') &&
-                        !(m.oldValue || '').split(' ').includes('has-frame'))
+                        !(m.oldValue || '').split(' ').includes('has-frame')) {
                     log('frame:' + m.target.className.split(' ')[0]);
+                    (__poster.modes = __poster.modes || []).push(m.target.mode || '');
+                }
                 for (const n of m.removedNodes || []) if (n.matches?.('img.poster')) log('removed');
                 for (const n of m.addedNodes || [])
                     if (n.matches?.('img.poster') && document.readyState !== 'loading') log('added');
@@ -3016,12 +3019,9 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                               attributeFilter: ['class'], attributeOldValue: true});
     """
 
-    def _popup_poster_handoff(self, no_rvfc=False):
-        """Open door1's pop-up on a poster, let it go live, then force a
-        reconnect; return the poster log."""
-        from selenium.webdriver.support.ui import WebDriverWait
-
-        self._patch_talk_cams(bridge=False)
+    def _popup_poster_open(self, no_rvfc=False, query='', **cam_extra):
+        """Open door1's pop-up on a poster (with POSTER_WATCH logging it)."""
+        self._patch_talk_cams(bridge=False, **cam_extra)
         tiny = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
         poster = patch('cameras.views._cached_poster', return_value=tiny)
         poster.start()
@@ -3032,8 +3032,17 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         script = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': source})
         self.addCleanup(self.driver.execute_cdp_cmd,
                         'Page.removeScriptToEvaluateOnNewDocument', script)
-        self.driver.get(f'{self.live_server_url}/cameras/popup/door1/')
-        frames = "return __poster.events.filter(e => e[0].startsWith('frame:')).length"
+        self.driver.get(f'{self.live_server_url}/cameras/popup/door1/{query}')
+
+    POSTER_FRAMES = "return __poster.events.filter(e => e[0].startsWith('frame:')).length"
+
+    def _popup_poster_handoff(self, no_rvfc=False):
+        """Open door1's pop-up on a poster, let it go live, then force a
+        reconnect; return the poster log."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._popup_poster_open(no_rvfc)
+        frames = self.POSTER_FRAMES
         WebDriverWait(self.driver, 20).until(lambda d: d.execute_script(frames) >= 1)
         first = self.driver.execute_script("return document.querySelector('video-stream.cam-main')")
         self.assertIsNone(self.driver.execute_script("return document.querySelector('img.poster')"))
@@ -3063,6 +3072,51 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     def test_popup_poster_handoff_without_frame_callbacks(self):
         """Same on a browser without requestVideoFrameCallback."""
         self._assert_handoff(self._popup_poster_handoff(no_rvfc=True))
+
+    def _needs_webrtc_h264(self):
+        # Chromium builds without proprietary codecs fall back to MSE (CI's
+        # Google Chrome has it).
+        if not self.driver.execute_script(
+                "return RTCRtpReceiver.getCapabilities('video').codecs.some(c => /h264/i.test(c.mimeType))"):
+            self.skipTest('This browser has no WebRTC H.264')
+
+    def test_popup_poster_hands_off_to_webrtc(self):
+        """The usual path: the main player's first WebRTC frame takes the
+        poster away (MSE is only the fallback)."""
+        self._needs_webrtc_h264()
+        log = self._popup_poster_handoff()
+        self._assert_handoff(log)
+        self.assertTrue(log['modes'][0].startswith('webrtc'), log['modes'])
+
+    def test_popup_poster_hands_off_to_low_player_first(self):
+        """?low=1: when the low quality stand-in shows before the full
+        stream, its first frame takes the poster away, and the full stream
+        failing and restarting underneath never brings it back."""
+        import time
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._needs_webrtc_h264()  # the low player is WebRTC only
+        # Only the low stream exists in go2rtc, so the main player keeps
+        # failing and being replaced while the low one plays.
+        source = urllib.parse.quote('ffmpeg:virtual?video#video=h264', safe='')
+        url = f'{GO2RTC_CI_URL}/api/streams?name=p109_main_low&src={source}'
+        with urllib.request.urlopen(urllib.request.Request(url, method='PUT', data=b''), timeout=10):
+            pass
+        self.addCleanup(lambda: urllib.request.urlopen(urllib.request.Request(
+            f'{GO2RTC_CI_URL}/api/streams?src=p109_main_low', method='DELETE'), timeout=10).close())
+        self._popup_poster_open(query='?low=1&aec=0', stream_name='p109_main', rtsp_url_low='rtsps://low')
+        WebDriverWait(self.driver, 20).until(lambda d: d.execute_script(self.POSTER_FRAMES) >= 1)
+        time.sleep(3)  # main player failures and restarts
+        log = self.driver.execute_script("return __poster")
+        events = [e[0] for e in log['events']]
+        self.assertTrue(log['atLoad'], 'poster painted with the page')
+        self.assertEqual(sorted(events[:2]), ['frame:cam-low', 'removed'], events)
+        self.assertEqual(log['events'][0][1], log['events'][1][1],
+                         'poster goes in the same task the video shows')
+        self.assertEqual(events.count('removed'), 1, events)
+        self.assertNotIn('added', events)
+        self.assertNotIn('frame:cam-main', events)
+        self.assertIsNone(self.driver.execute_script("return document.querySelector('img.poster')"))
 
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
@@ -4362,6 +4416,9 @@ class LiveDerivedTests(SimpleTestCase):
         import time
         frames_mod.clear()
         self.addCleanup(frames_mod.clear)
+        warmer = patch("cameras.frames._ensure_warmer")
+        warmer.start()
+        self.addCleanup(warmer.stop)
         frames_mod._live[self.KEY] = [time.monotonic(), b"one", 0]
         self.made = []
 
@@ -4438,10 +4495,173 @@ class LiveDerivedTests(SimpleTestCase):
             with self.assertRaises(Exception):
                 frames_mod.blurred(bad)
         huge = io.BytesIO()
-        Image.new('L', (5000, 4000)).save(huge, 'PNG')
+        Image.new('L', (8193, 2100)).save(huge, 'PNG')
         with self.assertRaises(ValueError):
             frames_mod.blurred(huge.getvalue())
 
+    def test_a_finished_conversion_is_published_before_the_slot_opens(self):
+        # Whoever gets the slot next must find the result, not convert again.
+        import threading
+
+        real = frames_mod._derive_slot
+        derive = self.derive
+
+        class Hooked:
+            fired = False
+
+            def acquire(self, blocking=True):
+                return real.acquire(blocking)
+
+            def release(self):
+                real.release()
+                if not Hooked.fired:
+                    Hooked.fired = True
+                    other = threading.Thread(target=derive)
+                    other.start()
+                    other.join()
+
+        with patch("cameras.frames._derive_slot", Hooked()):
+            self.assertEqual(self.derive(), b"blur:one")
+        self.assertTrue(Hooked.fired)
+        self.assertEqual(self.made, [b"one"])
+
+    def test_parallel_requests_convert_once(self):
+        import threading
+        gate, started = threading.Event(), threading.Event()
+
+        def slow(data):
+            started.set()
+            gate.wait(5)
+            return self.make(data)
+
+        results = []
+        first = threading.Thread(
+            target=lambda: results.append(frames_mod.live_derived(self.KEY, 'blur', slow)))
+        first.start()
+        self.assertTrue(started.wait(5))
+        others = [threading.Thread(
+            target=lambda: results.append(frames_mod.live_derived(self.KEY, 'blur', slow)))
+            for _ in range(8)]
+        for t in others:
+            t.start()
+        for t in others:
+            t.join(5)
+        gate.set()
+        first.join(5)
+        # The busy ones were black (None) rather than waiting or converting.
+        self.assertEqual(sorted(results, key=bool), [None] * 8 + [b"blur:one"])
+        self.assertEqual(self.made, [b"one"])
+        self.assertEqual(self.derive(), b"blur:one")
+        self.assertEqual(self.made, [b"one"])
+
+
+class LiveWarmTests(SimpleTestCase):
+    """Cold or expired pop-ups ask Protect for the still once, however many open."""
+
+    def setUp(self):
+        frames_mod.clear()
+        self.addCleanup(frames_mod.clear)
+        warmer = patch("cameras.frames._ensure_warmer")
+        warmer.start()
+        self.addCleanup(warmer.stop)
+
+    def _wait_idle(self, key):
+        import time
+        for _ in range(250):
+            with frames_mod._live_lock:
+                if key not in frames_mod._live_busy:
+                    return
+            time.sleep(0.02)
+        self.fail('fetch never finished')
+
+    def test_parallel_cold_popups_fetch_once(self):
+        import threading
+        from cameras import views
+        gate = threading.Event()
+        calls = []
+
+        def fetch(key):
+            calls.append(key)
+            gate.wait(5)
+            return _checker_jpeg()
+
+        with patch("cameras.views._fetch_live", side_effect=fetch):
+            out = []
+            threads = [threading.Thread(target=lambda: out.append(views._cached_poster("cam1")))
+                       for _ in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+            self.assertEqual(out, [None] * 12)  # cold: black at once, nobody waits
+            gate.set()
+            self._wait_idle(("cam1", views.POSTER_W))
+        self.assertEqual(calls, [("cam1", views.POSTER_W)])
+        # Warm now: the next pop-up gets the blur and fetches nothing.
+        with patch("cameras.views._fetch_live") as again:
+            self.assertTrue(views._cached_poster("cam1").startswith('data:image/jpeg;base64,'))
+        again.assert_not_called()
+
+    def test_expired_still_fetches_once(self):
+        import threading
+        import time
+        from cameras import views
+        key = ("cam1", views.POSTER_W)
+        frames_mod._live[key] = [time.monotonic() - frames_mod.LIVE_MAX_AGE - 1, _checker_jpeg(), 0]
+        gate = threading.Event()
+        calls = []
+
+        def fetch(k):
+            calls.append(k)
+            gate.wait(5)
+            return None  # Protect failed: stays black, and the next pop-up may try again
+
+        with patch("cameras.views._fetch_live", side_effect=fetch):
+            for _ in range(6):
+                self.assertIsNone(views._cached_poster("cam1"))
+            gate.set()
+            self._wait_idle(key)
+            self.assertEqual(calls, [key])
+            self.assertIsNone(views._cached_poster("cam1"))
+            self._wait_idle(key)
+        self.assertEqual(calls, [key, key])
+
+    def test_a_failing_fetch_is_contained(self):
+        from cameras import views
+        with patch("cameras.views._fetch_live", side_effect=OSError("nvr down")):
+            self.assertIsNone(views._cached_poster("cam1"))
+            self._wait_idle(("cam1", views.POSTER_W))
+        self.assertNotIn(("cam1", views.POSTER_W), frames_mod._live)
+
+
+def _jpeg(w, h):
+    import io
+    from PIL import Image
+    out = io.BytesIO()
+    Image.new('L', (w, h), 128).save(out, 'JPEG', quality=50)
+    return out.getvalue()
+
+
+class BlurShapeTests(SimpleTestCase):
+    """A still no camera would send is black, rejected before it's decoded (#109).
+    A valid 1x60000 JPEG once asked for a 32x1,920,000 resize."""
+
+    def test_extreme_shapes_are_black(self):
+        import time
+        from cameras import views
+        key = ("cam1", views.POSTER_W)
+        self.addCleanup(frames_mod.clear)
+        stills = [_jpeg(w, h) for w, h in ((1, 60000), (60000, 1), (8193, 2100), (4001, 1000))]
+        with patch("cameras.frames._ensure_warmer"), patch("cameras.views._fetch_live") as fetch, \
+                patch("PIL.Image.Image.convert") as decode:
+            for still in stills:
+                frames_mod.clear()
+                frames_mod._live[key] = [time.monotonic(), still, 0]
+                self.assertIsNone(views._cached_poster("cam1"))
+        decode.assert_not_called()
+        fetch.assert_not_called()
+        for w, h in ((1920, 1080), (1080, 1920), (4000, 1000)):
+            self.assertTrue(frames_mod.blurred(_jpeg(w, h)), (w, h))
 
 from . import popups as popups_mod  # noqa: E402
 
