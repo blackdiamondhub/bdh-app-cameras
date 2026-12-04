@@ -93,6 +93,8 @@ LIVE_MAX_ENTRIES = 64
 DERIVED_MAX_ENTRIES = 128
 DERIVED_MAX_BYTES = 1024  # a derived poster bigger than this isn't a blur
 NEGATIVE_MAX = 256
+LIVE_MAX_STILL = 2 * 1024 * 1024  # a bigger still is a failed fetch: not cached, not served
+BACKOFF_MAX = 256         # keys remembered as backed off; the oldest go first
 
 
 class Busy(Exception):
@@ -111,7 +113,7 @@ _negative = OrderedDict()
 _deriving = {}
 # key -> Future of its running or queued fetch.
 _live_busy = {}
-_backoff = {}  # key -> monotonic time it may be fetched again
+_backoff = OrderedDict()  # key -> monotonic time it may be fetched again (bounded)
 _epoch = 0     # bumped by live_clear(): older fetches and conversions are dropped
 _waiters = 0
 _live_lock = threading.Lock()
@@ -122,6 +124,21 @@ stats = {'fetches': 0, 'fetch_failures': 0, 'refused': 0, 'conversions': 0, 'con
 
 def _fresh(entry, now):
     return entry is not None and now - entry[0] <= LIVE_MAX_AGE
+
+
+def _prune_backoff(now):
+    # Caller holds _live_lock.
+    for key in [k for k, t in _backoff.items() if t <= now]:
+        del _backoff[key]
+    while len(_backoff) > BACKOFF_MAX:
+        _backoff.popitem(last=False)
+
+
+def _back_off(key, now):
+    # Caller holds _live_lock.
+    _backoff.pop(key, None)
+    _backoff[key] = now + LIVE_BACKOFF
+    _prune_backoff(now)
 
 
 # Fetches run on daemon threads (an executor's workers would hold up the
@@ -255,15 +272,18 @@ def _bound_live(keep=None):
         _drop_derived(key)
 
 
-def live_derive(key, name, make, wait=0.0, now=None):
+def live_derive(key, name, make, wait=0.0, now=None, since=None):
     """``(make(still), status)`` for the cached live still at ``key`` (never fetches).
 
-    status is 'ok' (with the bytes), 'missing' (no fresh still), 'busy' (no
-    decode slot or another request converting it within ``wait`` s) or
-    'failed'. The result is cached against the exact still it came from, so
+    status is 'ok' (with the bytes), 'missing' (no fresh still), 'window'
+    (the still was fetched before ``since``, a time.time(), or when isn't
+    known), 'busy' (no decode slot, another request converting it within
+    ``wait`` s, or the still changed while converting) or 'failed'. The
+    window check and the bytes come from the same entry, under one lock.
+    The result is cached against the exact still it came from, so
     a refreshed, expired, evicted or cleared still never serves an old
-    result, and a conversion that finishes after a refresh doesn't overwrite
-    the newer one. A still that failed to convert isn't tried again. One
+    result, and a conversion that finishes after a refresh is neither
+    published nor returned. A still that failed to convert isn't tried again. One
     conversion runs per (key, name), and conversions share the history
     decodes' slots (DECODE_SLOTS), so they never add to the peak.
     """
@@ -274,6 +294,10 @@ def live_derive(key, name, make, wait=0.0, now=None):
             entry = _live.get(key)
             if not _fresh(entry, now_):
                 return None, 'missing'
+            if since is not None:
+                wall = entry[3] if len(entry) > 3 else None
+                if wall is None or wall < since:
+                    return None, 'window'
             entry[2] = now_
             source = entry[1]
             done = _derived.get((key, name))
@@ -294,6 +318,7 @@ def live_derive(key, name, make, wait=0.0, now=None):
         left = deadline - time.monotonic()
         if not (_decode_slots.acquire(timeout=left) if left > 0 else _decode_slots.acquire(blocking=False)):
             return None, 'busy'
+        current = False
         _decode_begin()
         try:
             try:
@@ -323,6 +348,8 @@ def live_derive(key, name, make, wait=0.0, now=None):
         finally:
             _decode_slots.release()
             _decode_end()
+        if not current:
+            return None, 'busy'  # the still changed or was dropped meanwhile
         return (out, 'ok') if out else (None, 'failed')
     finally:
         with _live_lock:
@@ -449,28 +476,34 @@ def blurred(data):
 def _refresh(key, fetch, epoch=None, future=None):
     """Fetch ``key`` now and publish it; returns the still, or None.
 
-    A result from before a live_clear() (``epoch``) is returned but not
-    cached. A failure backs the key off for LIVE_BACKOFF s.
+    A result from before a live_clear() (``epoch``) is neither cached nor
+    returned, so no waiter serves a still the clear dropped. A failure (or
+    a still over LIVE_MAX_STILL) backs the key off for LIVE_BACKOFF s.
     """
     data = None
     try:
         data = fetch(key)
     except Exception as err:
         logger.debug("Live still fetch failed for %s: %s", key, err)
+    if data and len(data) > LIVE_MAX_STILL:
+        logger.debug("Live still for %s is %d bytes; dropped", key, len(data))
+        data = None
     now = time.monotonic()
     with _live_lock:
         stats['fetches'] += 1
+        stale = epoch is not None and epoch != _epoch
         if data:
-            if epoch is None or epoch == _epoch:
+            if not stale:
                 _publish(key, data, now)
                 _ensure_warmer(fetch)
             _backoff.pop(key, None)
         else:
             stats['fetch_failures'] += 1
-            _backoff[key] = now + LIVE_BACKOFF
+            if not stale:
+                _back_off(key, now)
         if future is None or _live_busy.get(key) is future:
             _live_busy.pop(key, None)
-    return data or None
+    return None if stale else (data or None)
 
 
 def _refresh_async(key, fetch):
@@ -491,6 +524,7 @@ def _warm_loop(fetch):
         time.sleep(LIVE_WARM_EVERY)
         now = time.monotonic()
         with _live_lock:
+            _prune_backoff(now)
             for key, entry in list(_live.items()):
                 if now - entry[2] > LIVE_WARM_FOR:
                     del _live[key]

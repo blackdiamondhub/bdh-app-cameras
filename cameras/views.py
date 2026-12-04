@@ -326,14 +326,17 @@ def _inline_posters(streams, request, arm='blur'):
     """
     if arm == 'none':
         return
+    window = None if policy.is_admin(request) else policy.event_window(request)
+    since = window.timestamp() if window is not None else None
     if arm == 'sharp':
+        # b18's still, under the same rules as the blur: fresh, inside the
+        # viewer's window, and a JPEG (anything else isn't a camera still).
         for stream in streams:
             if stream.get('camera_id'):
-                data = frames.live_peek((stream['camera_id'], POSTER_W))
-                if data:
-                    stream['poster'] = _data_uri(data)
+                meta = frames.live_peek_meta((stream['camera_id'], POSTER_W))
+                if meta and _in_window(meta[1], window) and meta[0][:3] == b'\xff\xd8\xff':
+                    stream['poster'] = _data_uri(meta[0])
         return
-    window = None if policy.is_admin(request) else policy.event_window(request)
     start = time.monotonic()
     converted = 0
     for stream in streams:
@@ -343,14 +346,15 @@ def _inline_posters(streams, request, arm='blur'):
         if converted >= INLINE_MAX_TILES or time.monotonic() - start > INLINE_BUDGET_S:
             continue
         key = (stream['camera_id'], POSTER_W)
-        meta = frames.live_peek_meta(key)
-        if meta is None:
+        # The window check and the bytes come from one cache entry (no gap
+        # for a refresh between them).
+        data, status = frames.live_derive(key, 'blur', frames.blurred, since=since)
+        if status == 'missing':
             continue  # the ?live=blur fallback fetches it (once, however many ask)
-        if not _in_window(meta[1], window):
+        if status == 'window':
             stream['poster_kind'] = 'none'
             continue
         converted += 1
-        data, status = frames.live_derive(key, 'blur', frames.blurred)
         if data:
             stream['poster'] = _data_uri(data)
             stream['poster_kind'] = 'inline'
@@ -479,7 +483,7 @@ def camera_feed_view(request):
     if show_events and sites:
         _inline_posters(sites[active_site]['streams'], request, poster_arm)
 
-    return render(request, 'cameras/camera_feeds.html', {
+    resp = render(request, 'cameras/camera_feeds.html', {
         'sites': sites,
         'active_site': active_site,
         'watch_path': WATCH_PATH,
@@ -494,6 +498,12 @@ def camera_feed_view(request):
         'keep_open': config.keep_open(),
         'video_mode': config.video_mode(),
     })
+    if 'trial' in request.GET:
+        # The load id is in this URL: never cache the page, never send the
+        # URL on as a referrer (go2rtc, Protect stills, anything it loads).
+        resp['Cache-Control'] = 'no-store'
+        resp['Referrer-Policy'] = 'no-referrer'
+    return resp
 
 
 def _forbidden():
@@ -611,19 +621,16 @@ def _live_blur(request, camera_id):
             not policy.can_see_moment(request, camera_id, timezone.now(), get_protect_cameras):
         return _no_poster('forbidden', 403)
     window = None if policy.is_admin(request) else policy.event_window(request)
+    since = window.timestamp() if window is not None else None
     key = (camera_id, POSTER_W)
-    meta = frames.live_peek_meta(key)
-    if meta is None:
+    # The window check and the bytes served come from one cache entry.
+    data, status = frames.live_derive(key, 'blur', frames.blurred, wait=0.5, since=since)
+    if status == 'missing':
         try:
             frames.live_fetch(key, _fetch_live, wait=frames.LIVE_WAIT)
         except frames.Busy:
             return _no_poster('busy')
-        meta = frames.live_peek_meta(key)
-        if meta is None:
-            return _no_poster('missing')
-    if not _in_window(meta[1], window):
-        return _no_poster('window')
-    data, status = frames.live_derive(key, 'blur', frames.blurred, wait=0.5)
+        data, status = frames.live_derive(key, 'blur', frames.blurred, wait=0.5, since=since)
     if not data:
         return _no_poster(status)
     resp = HttpResponse(data, content_type='image/jpeg')
@@ -754,8 +761,8 @@ def trial_report(request):
     if len(request.body) > trial.MAX_REPORT_BYTES:
         return JsonResponse({'error': 'too big'}, status=400)
     try:
-        raw = json.loads(request.body)
-    except ValueError:
+        raw = trial.parse_report(request.body)
+    except ValueError:  # bad JSON, or NaN/Infinity
         return JsonResponse({'error': 'bad json'}, status=400)
     report = trial.clean_report(raw)
     if report is None:

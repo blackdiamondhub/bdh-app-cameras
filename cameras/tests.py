@@ -3271,6 +3271,10 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             }
         }).observe(document, {subtree: true, childList: true, attributes: true,
                               attributeFilter: ['class', 'data-state', 'src'], attributeOldValue: true});
+        // Media events don't bubble; catch them on the way down.
+        document.addEventListener('emptied', e => {
+            if (card() && card().contains(e.target)) log('emptied', e.target.closest('video-stream')?.className || '');
+        }, true);
         __tile.stills = () => performance.getEntriesByType('resource')
             .map(e => e.name).filter(n => n.includes('/snapshot/'));
     """
@@ -3361,7 +3365,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         on = next(e for e in ev if e[0] == 'on' and e[1] > frames[0][1])
         caps = [e for e in ev if e[0] == 'src:capture']
         self.assertTrue(caps, ev)
-        self.assertEqual(caps[0][2], 'blob:')
+        self.assertEqual(caps[0][2], 'data:')
         self.assertTrue(all(e[1] > frames[0][1] for e in ev if e[0].startswith('src:') and e[0] != 'src:inline'))
         self.assertNotIn('src:fallback', [e[0] for e in ev])
         back = next(e for e in ev if e[0] == 'off' and e[1] > on[1])
@@ -3463,6 +3467,99 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertTrue(self.driver.execute_script(state)[2])
         self.assertEqual(cams, 2)
 
+    def _poster_pixels(self):
+        """Mean and spread of door1's poster pixels (a black or empty one is ~0, ~0)."""
+        return self.driver.execute_script("""
+            const img = document.querySelector('.cam-card[data-camera-id="door1"] .cam-poster');
+            const c = document.createElement('canvas');
+            c.width = img.naturalWidth; c.height = img.naturalHeight;
+            const x = c.getContext('2d');
+            x.drawImage(img, 0, 0);
+            const d = x.getImageData(0, 0, c.width, c.height).data;
+            let s = 0, n = 0, lo = 255, hi = 0;
+            for (let i = 0; i < d.length; i += 4) {
+                const v = (d[i] + d[i + 1] + d[i + 2]) / 3;
+                s += v; n++; lo = Math.min(lo, v); hi = Math.max(hi, v);
+            }
+            return [s / n, hi - lo];""")
+
+    def test_socket_drop_reconnects_on_a_blur_of_the_last_frame(self):
+        """go2rtc's own reconnect (its socket drops, then the new source
+        empties the <video>): the poster is a blur of the frame on screen,
+        taken before the 'emptied' that clears it, and the tile says
+        RECONNECTING (never CONNECTING) until video is back (PR #122, item 6)."""
+        self._page_open()
+        self._until(self.FRAMES + " >= 1", 20)
+        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 10)
+        n = len(self._tile_events())
+        self.driver.execute_script(
+            "document.querySelector('.cam-card[data-camera-id=\"door1\"] video-stream').ws.close()")
+        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'emptied')", 40)
+        self._until(self.FRAMES + " >= 2", 40)
+        ev = self._tile_events()[n:]
+        names = [e[0] for e in ev]
+        cap = names.index('src:capture')
+        self.assertLess(cap, names.index('emptied'), ev)
+        self.assertLess(cap, names.index('on'), ev)
+        live_again = names.index('state:live')
+        self.assertIn('state:reconnecting', names[:live_again], ev)
+        self.assertNotIn('state:connecting', names[:live_again], ev)
+        self.assertNotIn('src:fallback', names)
+        self.assertNotIn('src:inline', names)
+        mean, spread = self._poster_pixels()
+        self.assertGreater(spread, 10, 'a blur of real video, not a blank frame')
+
+    def _fs_streams(self):
+        """door1 with a high-res stream (p122_hi) over its grid one (p122_hi_low)."""
+        for name in ('p122_hi', 'p122_hi_low'):
+            source = urllib.parse.quote('ffmpeg:virtual?video#video=h264', safe='')
+            with urllib.request.urlopen(urllib.request.Request(
+                    f'{GO2RTC_CI_URL}/api/streams?name={name}&src={source}', method='PUT', data=b''), timeout=10):
+                pass
+            self.addCleanup(lambda n=name: urllib.request.urlopen(urllib.request.Request(
+                f'{GO2RTC_CI_URL}/api/streams?src={n}', method='DELETE'), timeout=10).close())
+
+    def test_high_res_loss_is_reconnecting_on_a_blur(self):
+        """Fullscreen high-res stalls: the tile shows a blur of the high-res
+        frame and RECONNECTING (not CONNECTING) until low-res plays (item 6)."""
+        from selenium.webdriver.common.by import By
+        self._fs_streams()
+        mode = patch('cameras.config.video_mode', return_value='mse')  # plays on rigs without WebRTC too
+        mode.start()
+        self.addCleanup(mode.stop)
+        self._page_open(stream_name='p122_hi', rtsp_url_low='rtsps://low')
+        self._until(self.FRAMES + " >= 1", 20)
+        card = self.driver.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="door1"]')
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        try:
+            self._until("return document.fullscreenElement !== null", 3)
+        except Exception:
+            self.skipTest("Browser did not enter fullscreen")
+        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]')"
+                    ".classList.contains('hi-live')", 30)
+        # Let high-res settle (MSE may buffer once, 'waiting', right after
+        # the reveal) so only the stall's events are judged.
+        live = "return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'"
+        self._until(live, 10)
+        time.sleep(3)
+        self._until(live, 10)
+        n = len(self._tile_events())
+        # Stall high-res (its frame count stops): the watchdog restarts it.
+        self.driver.execute_script("""
+            const v = document.querySelector('.cam-card[data-camera-id="door1"] video-stream.cam-hi').video;
+            const q = v.getVideoPlaybackQuality();
+            v.getVideoPlaybackQuality = () => q;""")
+        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'state:reconnecting')", 40)
+        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'state:live')", 40)
+        ev = self._tile_events()[n:]
+        names = [e[0] for e in ev]
+        live_again = names.index('state:live')
+        self.assertNotIn('state:connecting', names[:live_again], ev)
+        cap = names.index('src:capture')
+        self.assertLess(cap, names.index('state:reconnecting') + 1, ev)
+        self.assertLess(cap, names.index('on'), ev)
+        self.driver.execute_script("document.exitFullscreen()")
+
     def _patched_sites(self):
         """A second site tab (another camera on test_cam) next to door1's."""
         from . import views
@@ -3507,6 +3604,11 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     # The A/B reporter (#118, b20 only). Time is shifted forward in the page
     # (performance.now) to put the first frame late without waiting for it.
     def _trial_page(self, shift_ms):
+        shift = ("const __pn = performance.now.bind(performance);"
+                 f"performance.now = () => __pn() + {shift_ms};\n")
+        return self._trial_page_before(shift)
+
+    def _trial_page_before(self, before):
         import shutil
         import tempfile
         from . import trial
@@ -3518,9 +3620,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         token = trial.mint_load('blur', 600)
         shift = ("const __f = window.fetch; window.fetch = (u, o) => { const r = __f(u, o);"
                  " if (String(u).includes('trial/report')) r.then(x => { window.__trialPost = x.status; },"
-                 " e => { window.__trialPost = String(e); }); return r; };\n"
-                 "const __pn = performance.now.bind(performance);"
-                 f"performance.now = () => __pn() + {shift_ms};\n")
+                 " e => { window.__trialPost = String(e); }); return r; };\n" + before)
         self._page_open(before=shift, query=f'?trial={token}')
         return trial
 
@@ -3557,6 +3657,40 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertGreater(tile['total'], 0)
         self.assertEqual((rep['arm'], tile['poster'], tile['poster_w']), ('blur', 'inline', 32))
         self.assertTrue(rep['framed'] is False)
+
+    def _trial_unobserved(self, before):
+        trial = self._trial_page_before(before)
+        rep = self._trial_report(trial)
+        return rep['tiles'][0]
+
+    def test_trial_window_while_hidden_is_incomplete(self):
+        """A window the page couldn't observe (hidden part way) is
+        incomplete, whatever its counts (PR #122 review, item 1)."""
+        hide = ("Object.defineProperty(document, 'hidden', {get: () => !!window.__hide});\n"
+                "window.__camHideLater = () => { window.__hide = true;"
+                " document.dispatchEvent(new Event('visibilitychange')); };\n")
+        trial = self._trial_page_before(hide)
+        self._until(self.FRAMES + " >= 1", 20)
+        self.driver.execute_script("__camHideLater()")
+        tile = self._trial_report(trial)['tiles'][0]
+        self.assertEqual(tile['unobserved'], 'hidden')
+        self.assertFalse(tile['complete'])
+
+    def test_trial_window_without_counters_is_incomplete(self):
+        tile = self._trial_unobserved("delete HTMLVideoElement.prototype.getVideoPlaybackQuality;\n")
+        self.assertEqual(tile['unobserved'], 'no_counters')
+        self.assertFalse(tile['complete'])
+
+    def test_trial_window_with_a_replaced_player_is_incomplete(self):
+        trial = self._trial_page_before('')
+        self._until(self.FRAMES + " >= 1", 20)
+        # What the page sees when a player's source is swapped mid-window.
+        self.driver.execute_script(
+            "document.querySelector('.cam-card[data-camera-id=\"door1\"] video-stream').video"
+            ".dispatchEvent(new Event('emptied'))")
+        tile = self._trial_report(trial)['tiles'][0]
+        self.assertEqual(tile['unobserved'], 'replaced')
+        self.assertFalse(tile['complete'])
 
     def test_trial_report_cut_short_is_incomplete(self):
         trial = self._trial_page(0)
@@ -3926,6 +4060,7 @@ from datetime import datetime, timedelta, timezone as dt_tz  # noqa: E402
 from django.utils import timezone as dj_tz  # noqa: E402
 from . import events as ev_mod  # noqa: E402
 from . import frames as frames_mod  # noqa: E402
+from . import views as views_mod  # noqa: E402
 from .models import ProtectEvent  # noqa: E402
 
 
@@ -4959,9 +5094,49 @@ class LiveDerivedTests(SimpleTestCase):
             # The still is refreshed while this one converts.
             frames_mod._refresh(self.KEY, lambda key: b"two")
             return b"blur:" + data
-        self.assertEqual(frames_mod.live_derived(self.KEY, 'blur', slow), b"blur:one")
+        # Neither published nor served: it's a blur of a still that's gone.
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', slow), (None, 'busy'))
         self.assertNotIn((self.KEY, 'blur'), frames_mod._derived)
         self.assertEqual(self.derive(), b"blur:two")
+
+    def test_a_conversion_overtaken_by_a_clear_or_eviction_is_not_served(self):
+        def cleared(data):
+            frames_mod.live_clear()
+            return b"blur:" + data
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', cleared), (None, 'busy'))
+        import time
+        frames_mod._live[self.KEY] = [time.monotonic(), b"one", 0]
+
+        def evicted(data):
+            with frames_mod._live_lock:
+                del frames_mod._live[self.KEY]
+            return b"blur:" + data
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', evicted), (None, 'busy'))
+        self.assertEqual(frames_mod._derived, {})
+
+    def test_window_is_checked_against_the_entry_served(self):
+        import time
+        now = time.time()
+        frames_mod._live[self.KEY] = [time.monotonic(), b"old", 0, now - 3600]
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
+                         (None, 'window'))
+        frames_mod._live[self.KEY] = [time.monotonic(), b"nowall", 0]  # fetch time unknown
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
+                         (None, 'window'))
+        self.assertEqual(self.made, [])
+        frames_mod._live[self.KEY] = [time.monotonic(), b"new", 0, now]
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
+                         (b"blur:new", 'ok'))
+
+        # A refresh to an out-of-window entry while converting: not served.
+        def swap(data):
+            frames_mod._live[self.KEY] = [time.monotonic(), b"older", 0, now - 3600]
+            return b"blur:" + data
+        frames_mod.live_reset_derived()
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', swap, since=now - 60),
+                         (None, 'busy'))
+        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
+                         (None, 'window'))
 
     def test_failure_and_busy_are_none(self):
         import time
@@ -7069,6 +7244,88 @@ class CameraPageBlurTests(GuestTestCase):
                 self.assertEqual(resp.context["trial_id"], "")
                 assertCameraPagePostersBlurred(self, resp.content.decode(), self.source)
 
+    def test_sharp_arm_serves_only_fresh_eligible_stills(self):
+        """The A/B's sharp baseline obeys the blur arm's rules: no still
+        from before a guest's window, none expired, nothing but a JPEG."""
+        import time as _t
+        from django.test import RequestFactory
+        local = dj_tz.localtime(dj_tz.now() - timedelta(minutes=30)).replace(tzinfo=None)
+        self.guests(events="since", events_since=local.isoformat())
+        request = RequestFactory().get("/cameras/")
+
+        def sharp(entry):
+            frames_mod.clear()
+            if entry is not None:
+                frames_mod._live[("pub", 640)] = entry
+            streams = [{"camera_id": "pub"}]
+            views_mod._inline_posters(streams, request, "sharp")
+            return streams[0].get("poster")
+        now = _t.monotonic()
+        self.assertIsNone(sharp([now, self.source, 0, _t.time() - 3600]))  # before the window
+        self.assertIsNone(sharp([now, self.source, 0]))                      # fetch time unknown
+        self.assertIsNone(sharp([now - frames_mod.LIVE_MAX_AGE - 1, self.source, 0, _t.time()]))
+        self.assertIsNone(sharp([now, _png(), 0, _t.time()]))                # not a JPEG
+        self.assertEqual(sharp([now, self.source, 0, _t.time()]), views_mod._data_uri(self.source))
+        self.is_admin = True  # no window
+        self.assertEqual(sharp([now, self.source, 0, _t.time() - 3600]), views_mod._data_uri(self.source))
+
+
+class LiveBlurConcurrencyTests(SimpleTestCase):
+    """N parallel cold ``?live=blur`` requests through the real view, on
+    plain threads (no live server, no serial lock): one Protect fetch, one
+    conversion, every request served the same blur (#118)."""
+
+    N = 8
+
+    def setUp(self):
+        frames_mod.clear()
+        self.addCleanup(frames_mod.clear)
+        self.fetches = []
+        self.lock = threading.Lock()
+        source = _checker_jpeg()
+
+        def fetch(key):
+            with self.lock:
+                self.fetches.append(key)
+            time.sleep(0.3)  # every request arrives while it runs
+            return source
+        for target, kw in (
+            ("cameras.frames._ensure_warmer", {}),
+            ("cameras.views._fetch_live", {"side_effect": fetch}),
+            ("cameras.views.get_protect_cameras", {"return_value": GUEST_SITES}),
+            ("cameras.policy.is_admin", {"return_value": True}),
+            ("cameras.policy.can_view", {"return_value": True}),
+            ("cameras.policy.can_see_events", {"return_value": True}),
+            ("cameras.policy.can_see_moment", {"return_value": True}),
+        ):
+            p = patch(target, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_parallel_cold_requests_fetch_and_convert_once(self):
+        from django.test import RequestFactory
+        factory = RequestFactory()
+        before = frames_mod.stats["conversions"]
+        go = threading.Barrier(self.N)
+        results = []
+
+        def ask():
+            request = factory.get("/cameras/snapshot/pub/?live=blur")
+            go.wait(5)
+            resp = views_mod.snapshot(request, "pub")
+            with self.lock:
+                results.append((resp.status_code, resp.get("X-Poster"), resp.content))
+        threads = [threading.Thread(target=ask) for _ in range(self.N)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        self.assertEqual(len(results), self.N)
+        self.assertEqual({r[:2] for r in results}, {(200, "ok")})
+        self.assertEqual(len({r[2] for r in results}), 1)
+        self.assertEqual(self.fetches, [("pub", 640)])
+        self.assertEqual(frames_mod.stats["conversions"] - before, 1)
+
 
 class LiveCacheBoundsTests(SimpleTestCase):
     """One fetch and one conversion per still however many ask, and every
@@ -7191,9 +7448,53 @@ class LiveCacheBoundsTests(SimpleTestCase):
         def make(data):
             frames_mod._refresh(key, lambda k: newer)  # refreshed mid-conversion
             return b"old blur"
-        self.assertEqual(frames_mod.live_derive(key, 'blur', make), (b"old blur", 'ok'))
+        self.assertEqual(frames_mod.live_derive(key, 'blur', make), (None, 'busy'))
         self.assertNotIn((key, 'blur'), frames_mod._derived)
         self.assertNotEqual(frames_mod.live_derived(key, 'blur', lambda d: b"new"), b"old blur")
+
+    def test_waiters_on_a_fetch_from_before_a_clear_get_nothing(self):
+        import threading
+        gate, started = threading.Event(), threading.Event()
+
+        def fetch(key):
+            started.set()
+            gate.wait(5)
+            return self.source
+        got = []
+        waiter = threading.Thread(target=lambda: got.append(
+            frames_mod.live_fetch(("c", 640), fetch, wait=5)))
+        waiter.start()
+        self.assertTrue(started.wait(5))
+        frames_mod.live_clear()
+        gate.set()
+        waiter.join(5)
+        self.assertEqual(got, [None])
+        self.assertIsNone(frames_mod.live_peek(("c", 640)))
+        self.assertEqual(frames_mod.live_state()["backoff"], [])
+
+    def test_an_oversized_still_is_a_failed_fetch(self):
+        big = b"\xff\xd8\xff" + b"x" * frames_mod.LIVE_MAX_STILL
+        self.assertIsNone(frames_mod.live_get(("c", 640), lambda k: big))
+        self.assertNotIn(("c", 640), frames_mod._live)
+        self.assertEqual(frames_mod.live_state()["backoff"], ["c:640"])
+
+    def test_backoff_is_bounded_and_pruned(self):
+        for i in range(frames_mod.BACKOFF_MAX + 50):
+            frames_mod.live_get((f"f{i}", 640), lambda k: None)
+        self.assertLessEqual(len(frames_mod._backoff), frames_mod.BACKOFF_MAX)
+        # The newest are kept; expired ones go on the next insert or warm pass.
+        self.assertIn((f"f{frames_mod.BACKOFF_MAX + 49}", 640), frames_mod._backoff)
+        later = time.monotonic() + frames_mod.LIVE_BACKOFF + 1
+        with frames_mod._live_lock:
+            frames_mod._prune_backoff(later)
+        self.assertEqual(len(frames_mod._backoff), 0)
+        clock = MagicMock(monotonic=lambda: later, sleep=MagicMock(side_effect=[None, StopIteration]))
+        with frames_mod._live_lock:
+            frames_mod._backoff[("x", 640)] = later - 1
+        with patch("cameras.frames.time", clock):
+            with self.assertRaises(StopIteration):
+                frames_mod._warm_loop(lambda key: None)
+        self.assertEqual(len(frames_mod._backoff), 0)
 
     def test_still_cache_is_bounded(self):
         big = b"x" * (1024 * 1024)
@@ -7379,3 +7680,73 @@ class TrialTests(TestCase):
         out = io.StringIO()
         call_command("cameras_trial", "mint-control", stdout=out)
         self.assertEqual(len(out.getvalue().split()), 1)
+
+    def test_trial_page_is_not_stored_or_referred(self):
+        token = self.trial.mint_load("blur", 600)
+        for query in (f"?trial={token}", "?trial=spent-or-bogus"):
+            with self.subTest(query=query[:12]):
+                resp = self.client.get(f"/cameras/{query}")
+                self.assertEqual(resp["Cache-Control"], "no-store")
+                self.assertEqual(resp["Referrer-Policy"], "no-referrer")
+        self.assertNotIn("Referrer-Policy", self.client.get("/cameras/"))
+
+    def test_non_finite_numbers_are_refused(self):
+        clean = self.trial.clean_report
+        out = clean({"ttfb_ms": float("inf"), "tiles": [
+            {"first_ms": float("nan"), "window_ms": float("inf"), "dropped": float("-inf"),
+             "total": 300, "complete": True}]})
+        tile = out["tiles"][0]
+        self.assertEqual((out["ttfb_ms"], tile["first_ms"], tile["window_ms"], tile["dropped"]),
+                         (None, None, None, None))
+        self.assertFalse(tile["complete"])
+        token = self.trial.mint_load("blur", 600)
+        self.client.get(f"/cameras/?trial={token}")
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            body = ('{"trial": "%s", "tiles": [{"cam": "pub", "first_ms": %s, "window_ms": 10000,'
+                    ' "dropped": 0, "total": 300, "complete": true}]}' % (token, literal))
+            resp = self.client.post("/cameras/trial/report/", body, content_type="application/json")
+            self.assertEqual(resp.status_code, 400, literal)
+        # Refused bodies don't use up the load's one report.
+        self.assertEqual(self.report(token).status_code, 200)
+
+    def test_unobserved_windows_are_incomplete(self):
+        base = {"first_ms": 900, "window_ms": 10000, "dropped": 0, "total": 300, "complete": True}
+        clean = self.trial.clean_report
+        self.assertTrue(clean({"tiles": [base]})["tiles"][0]["complete"])
+        for why in ("hidden", "no_counters", "no_frame", "short", "replaced"):
+            self.assertFalse(clean({"tiles": [{**base, "unobserved": why}]})["tiles"][0]["complete"], why)
+        self.assertFalse(clean({"tiles": [{**base, "total": None}]})["tiles"][0]["complete"])
+
+    def test_store_is_locked_across_processes_and_written_atomically(self):
+        import multiprocessing
+        ctx = multiprocessing.get_context("fork")
+        token = self.trial.mint_load("sharp", 600)
+        results = ctx.Queue()
+
+        def consume(q):
+            q.put(self.trial.consume_load(token) or "")
+        procs = [ctx.Process(target=consume, args=(results,)) for _ in range(6)]
+        for p in procs:
+            p.start()
+        got = sorted(results.get(timeout=20) for _ in procs)
+        for p in procs:
+            p.join(10)
+        self.assertEqual(got, [""] * 5 + ["sharp"])
+        # Concurrent mints from several processes all land (no lost update).
+        minted = ctx.Queue()
+        procs = [ctx.Process(target=lambda q: q.put(self.trial.mint_load("blur", 600)), args=(minted,))
+                 for _ in range(6)]
+        for p in procs:
+            p.start()
+        tokens = [minted.get(timeout=20) for _ in procs]
+        for p in procs:
+            p.join(10)
+        self.assertEqual([self.trial.consume_load(t) for t in tokens], ["blur"] * 6)
+        # A failed write leaves the old store whole and no temp file behind.
+        path = __import__("pathlib").Path(self.tmp) / "cameras-trial.json"
+        before = path.read_text()
+        with patch("cameras.trial.os.replace", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.trial.mint_load("blur", 600)
+        self.assertEqual(path.read_text(), before)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")), [])

@@ -15,17 +15,28 @@ secret. Two kinds of credential, stored only as SHA-256 hashes with expiry:
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # not on Windows; the app only runs on Linux
+    fcntl = None
 
 ARMS = ('sharp', 'blur', 'none')
 REPORT_WINDOW = 60
 MAX_TTL = 6 * 3600
 CONTROL_HEADER = 'HTTP_X_CAMERAS_TRIAL_CONTROL'
 
+# Threads in this process take _lock; processes (a second worker, or
+# ``manage.py cameras_trial`` minting next to the app) take an flock on a
+# lock file next to the store. Every read-modify-write holds both.
 _lock = threading.Lock()
 
 
@@ -39,6 +50,25 @@ def _path():
 
 def reports_path():
     return _dir() / "cameras-trial-reports.jsonl"
+
+
+def _lock_path():
+    return _dir() / "cameras-trial.lock"
+
+
+@contextmanager
+def _locked():
+    with _lock:
+        path = _lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a') as f:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def _hash(token):
@@ -63,11 +93,25 @@ def _load():
 
 
 def _save(data):
+    """Write the store atomically: a private temp file, fsynced, renamed over it.
+
+    Caller holds _locked(). A crash leaves the old store, never half a new one.
+    """
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data))
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.cameras-trial.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(json.dumps(data))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _prune(data, now):
@@ -91,7 +135,7 @@ def _find(store, token):
 def mint_control(ttl):
     token = secrets.token_hex(16)
     now = time.time()
-    with _lock:
+    with _locked():
         data = _load()
         _prune(data, now)
         data['control'][_hash(token)] = {'exp': now + min(max(ttl, 60), MAX_TTL)}
@@ -104,7 +148,7 @@ def mint_load(arm, ttl):
         raise ValueError(f"arm must be one of {ARMS}")
     token = secrets.token_hex(16)
     now = time.time()
-    with _lock:
+    with _locked():
         data = _load()
         _prune(data, now)
         data['loads'][_hash(token)] = {'arm': arm, 'exp': now + min(max(ttl, 60), MAX_TTL),
@@ -117,7 +161,7 @@ def check_control(request):
     """True if the request carries a live control token in its header."""
     token = request.META.get(CONTROL_HEADER)
     now = time.time()
-    with _lock:
+    with _locked():
         _h, rec = _find(_load()['control'], token)
     return rec is not None and rec['exp'] >= now
 
@@ -125,7 +169,7 @@ def check_control(request):
 def consume_load(token, info=None):
     """The arm of an unused, live load id, marking it used; else None. Atomic."""
     now = time.time()
-    with _lock:
+    with _locked():
         data = _load()
         h, rec = _find(data['loads'], token)
         if rec is None or rec['exp'] < now or rec.get('loaded') is not None:
@@ -139,7 +183,7 @@ def consume_load(token, info=None):
 def consume_report(token):
     """``(arm, info)`` for a loaded id's one report within REPORT_WINDOW s; else None. Atomic."""
     now = time.time()
-    with _lock:
+    with _locked():
         data = _load()
         h, rec = _find(data['loads'], token)
         if rec is None or rec.get('loaded') is None or rec.get('reported') \
@@ -151,7 +195,7 @@ def consume_report(token):
 
 
 def append_report(record):
-    with _lock:
+    with _locked():
         path = reports_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, 'a') as f:
@@ -166,14 +210,26 @@ FRAMES_MAX = 10_000
 _TILE_MS = ('first_ms', 'window_ms', 'poster_ms')
 _TILE_FRAMES = ('dropped', 'total', 'poster_w')
 _TILE_ENUM = {'transport': ('webrtc', 'mse', 'hls', 'mjpeg', ''),
-              'poster': ('inline', 'fallback', 'none', 'busy', 'failed', '')}
-_TOP_MS = ('ttfb_ms', 'all_live_ms', 'sent_ms')
+              'poster': ('inline', 'fallback', 'none', 'busy', 'failed', ''),
+              # Why a tile's window couldn't be fully observed (item 1 of the
+              # PR #122 review): it is then incomplete, whatever its counts.
+              'unobserved': ('', 'hidden', 'no_counters', 'no_frame', 'short', 'replaced')}
+_TOP_MS = ('ttfb_ms', 'all_live_ms', 'sent_ms', 'raf_frames', 'raf_long', 'raf_max_ms')
 
 
 def _num(value, top):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return max(0, min(top, round(value)))
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not a number")
+
+
+def parse_report(body):
+    """The JSON body, refusing NaN and Infinity (json.loads takes them by default)."""
+    return json.loads(body, parse_constant=_no_constant)
 
 
 def clean_report(raw):
@@ -193,7 +249,9 @@ def clean_report(raw):
         tile.update({k: _num(t.get(k), FRAMES_MAX) for k in _TILE_FRAMES})
         for k, allowed in _TILE_ENUM.items():
             tile[k] = t.get(k) if t.get(k) in allowed else ''
-        tile['complete'] = t.get('complete') is True and (tile['window_ms'] or 0) >= 10_000
+        tile['complete'] = t.get('complete') is True and (tile['window_ms'] or 0) >= 10_000 \
+            and tile['unobserved'] == '' and tile['first_ms'] is not None \
+            and tile['dropped'] is not None and tile['total'] is not None
         tiles.append(tile)
     out['tiles'] = tiles
     return out
