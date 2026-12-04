@@ -69,7 +69,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
 <div class="cam-talk-toast" role="status"></div>{% endif %}
 {% if door_name %}{% include "cameras/_unlock_button.html" %}{% endif %}
 </div>
-<div class="state">LIVE</div>
+<div class="state">CONNECTING</div>
 <script>
     // Sound and talkback. Sound starts on (the pop-up is for answering the
     // door); the mic only opens when the talk button is tapped, and only in
@@ -279,7 +279,21 @@ repainting animations stall WebRTC video decode. See README "Display performance
         next.classList.remove('has-frame');
         el.replaceWith(next);
         teardown(el);
+        liveLabel();
         start(next, mode);
+    }
+
+    // The label says LIVE only while a player (main or low) is showing frames
+    // and not stalled; until the first frame, and through a reconnect, it
+    // says CONNECTING (issue #112). Set from visible(), not from 'playing',
+    // which fires before anything is on screen.
+    function liveLabel() {
+        const on = [...document.querySelectorAll('video-stream.has-frame')]
+            .some(p => p.isConnected && !p._waiting);
+        const state = on ? 'live' : 'connecting';
+        if (document.body.dataset.state === state) return;
+        document.body.dataset.state = state;
+        document.querySelector('.state').textContent = on ? 'LIVE' : 'CONNECTING';
     }
 
     // The one place a player becomes visible (main or low, WebRTC or MSE, first
@@ -289,6 +303,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
     function visible(el) {
         if (!el.isConnected) return false;
         el.classList.add('has-frame');
+        el._waiting = false;
+        liveLabel();
         const poster = document.querySelector('.poster');
         if (poster) {
             T.posterW = poster.naturalWidth || 0;
@@ -384,10 +400,10 @@ repainting animations stall WebRTC video decode. See README "Display performance
             // show that rather than a speaker that claims to be on.
             if (!split) watchAutoplayMute(el);
             v.playsInline = true;
-            v.addEventListener('playing', () => { mark('playing'); live = true; restarts = 0; document.body.dataset.state = 'live'; waitFrame(el); });
+            v.addEventListener('playing', () => { mark('playing'); live = true; restarts = 0; el._waiting = false; liveLabel(); waitFrame(el); });
             v.addEventListener('timeupdate', () => { if (!v.paused) waitFrame(el); });
-            v.addEventListener('emptied', () => { el._frameWait = false; el.classList.remove('has-frame'); });
-            v.addEventListener('waiting', () => { document.body.dataset.state = 'connecting'; });
+            v.addEventListener('emptied', () => { el._frameWait = false; el.classList.remove('has-frame'); liveLabel(); });
+            v.addEventListener('waiting', () => { el._waiting = true; liveLabel(); });
         }
         el._dog = setInterval(() => {
             // a hidden page doesn't render frames; don't count that as a stall
@@ -401,7 +417,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
             const limit = live ? STALL_MS : START_MS;
             if (!dead && Date.now() - lastProgress < limit) return;
             clearInterval(el._dog);
-            document.body.dataset.state = 'connecting';
+            el._waiting = true;
+            liveLabel();
             const delay = Math.min(1000 * 2 ** restarts, BACKOFF_MAX_MS);
             restarts += 1;
             console.warn(`Stream ${el.dataset.streamName} ${live ? 'stalled' : 'never started'}; restarting in ${delay} ms`);
@@ -446,7 +463,6 @@ repainting animations stall WebRTC video decode. See README "Display performance
         v.controls = false;
         v.playsInline = true;
         v.addEventListener('playing', () => {
-            document.body.dataset.state = 'live';
             if (!v.requestVideoFrameCallback) { if (visible(el)) mark('lowshown'); return; }
             let seen = 0;
             const check = () => {

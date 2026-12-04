@@ -3004,22 +3004,28 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         const log = what => __poster.events.push([what, batch]);
         document.addEventListener('DOMContentLoaded', () => {
             __poster.atLoad = !!document.querySelector('img.poster');
+            __poster.labelAtLoad = document.querySelector('.state').textContent;
         });
         new MutationObserver(list => {
             batch += 1;
             for (const m of list) {
-                if (m.type === 'attributes' && m.target.matches('video-stream') &&
+                if (m.type === 'attributes' && m.attributeName === 'data-state' && m.target === document.body)
+                    log('state:' + document.body.dataset.state + ':' + document.querySelector('.state').textContent);
+                if (m.type === 'attributes' && m.attributeName === 'class' && m.target.matches('video-stream') &&
                         m.target.classList.contains('has-frame') &&
                         !(m.oldValue || '').split(' ').includes('has-frame')) {
                     log('frame:' + m.target.className.split(' ')[0]);
                     (__poster.modes = __poster.modes || []).push(m.target.mode || '');
                 }
                 for (const n of m.removedNodes || []) if (n.matches?.('img.poster')) log('removed');
-                for (const n of m.addedNodes || [])
-                    if (n.matches?.('img.poster') && document.readyState !== 'loading') log('added');
+                for (const n of m.addedNodes || []) {
+                    if (document.readyState === 'loading') continue;
+                    if (n.matches?.('img.poster')) log('added');
+                    if (n.matches?.('video-stream.cam-main')) log('replaced:cam-main');
+                }
             }
         }).observe(document, {subtree: true, childList: true, attributes: true,
-                              attributeFilter: ['class'], attributeOldValue: true});
+                              attributeFilter: ['class', 'data-state'], attributeOldValue: true});
     """
 
     def _popup_poster_open(self, no_rvfc=False, query='', **cam_extra):
@@ -3058,14 +3064,39 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         return self.driver.execute_script("return __poster")
 
     def _assert_handoff(self, log):
-        events = [e[0] for e in log['events']]
+        events = [e[0] for e in log['events'] if not e[0].startswith(('state:', 'replaced:'))]
         self.assertTrue(log['atLoad'], 'poster painted with the page')
         self.assertNotIn('added', events)
         self.assertEqual(events.count('removed'), 1, events)
         self.assertEqual(sorted(events[:2]), ['frame:cam-main', 'removed'], events)
-        self.assertEqual(log['events'][0][1], log['events'][1][1],
+        self.assertEqual(self._batch(log, 'frame:'), self._batch(log, 'removed'),
                          'poster goes in the same task the video shows')
         self.assertIsNone(self.driver.execute_script("return document.querySelector('img.poster')"))
+        # #112: CONNECTING until the first frame, LIVE with it, CONNECTING
+        # again while the stream reconnects, then LIVE on the new player's frame.
+        states = [e[0] for e in log['events'] if e[0].startswith('state:')]
+        self.assertEqual(log['labelAtLoad'], 'CONNECTING')
+        self.assertEqual(states[0], 'state:live:LIVE', log['events'])
+        self.assertEqual(self._batch(log, 'state:live'), self._batch(log, 'frame:'),
+                         'LIVE comes with the first frame, not before')
+        self.assertIn('state:connecting:CONNECTING', states)
+        self.assertEqual(states[-1], 'state:live:LIVE', log['events'])
+        # The reconnect: the player that showed video is replaced, the label
+        # goes back to CONNECTING, and LIVE returns with the new player's frame.
+        ev = log['events']
+        first = self._batch(log, 'frame:')
+        swap = next(e[1] for e in ev if e[1] > first and e[0] == 'replaced:cam-main')
+        upto = [e[0] for e in ev if e[1] <= swap and e[0].startswith('state:')]
+        self.assertEqual(upto[-1], 'state:connecting:CONNECTING', ev)
+        after = [e for e in ev if e[1] > swap]
+        back = next(e for e in after if e[0].startswith('state:'))
+        frame = next(e for e in after if e[0].startswith('frame:'))
+        self.assertEqual(back, ['state:live:LIVE', frame[1]], ev)
+
+    @staticmethod
+    def _batch(log, prefix):
+        """Observer batch of the first event starting with ``prefix``."""
+        return next(e[1] for e in log['events'] if e[0].startswith(prefix))
 
     def test_popup_poster_goes_when_video_shows_and_stays_gone(self):
         """#109: the stand-in is only there until the first frame, and a
@@ -3095,7 +3126,6 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         """?low=1: when the low quality stand-in shows before the full
         stream, its first frame takes the poster away, and the full stream
         failing and restarting underneath never brings it back."""
-        import time
         from selenium.webdriver.support.ui import WebDriverWait
 
         self._needs_webrtc_h264()  # the low player is WebRTC only
@@ -3109,17 +3139,26 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             f'{GO2RTC_CI_URL}/api/streams?src=p109_main_low', method='DELETE'), timeout=10).close())
         self._popup_poster_open(query='?low=1&aec=0', stream_name='p109_main', rtsp_url_low='rtsps://low')
         WebDriverWait(self.driver, 20).until(lambda d: d.execute_script(self.POSTER_FRAMES) >= 1)
-        time.sleep(3)  # main player failures and restarts
+        # Wait for the failing main player to be replaced (WebRTC gives up,
+        # MSE takes over) while the low one plays on.
+        WebDriverWait(self.driver, 30).until(lambda d: d.execute_script(
+            "return __poster.events.some(e => e[0] === 'replaced:cam-main')"))
         log = self.driver.execute_script("return __poster")
-        events = [e[0] for e in log['events']]
+        events = [e[0] for e in log['events'] if not e[0].startswith(('state:', 'replaced:'))]
         self.assertTrue(log['atLoad'], 'poster painted with the page')
         self.assertEqual(sorted(events[:2]), ['frame:cam-low', 'removed'], events)
-        self.assertEqual(log['events'][0][1], log['events'][1][1],
+        self.assertEqual(self._batch(log, 'frame:'), self._batch(log, 'removed'),
                          'poster goes in the same task the video shows')
         self.assertEqual(events.count('removed'), 1, events)
         self.assertNotIn('added', events)
         self.assertNotIn('frame:cam-main', events)
         self.assertIsNone(self.driver.execute_script("return document.querySelector('img.poster')"))
+        # #112: LIVE with the low player's first frame, and it stays LIVE
+        # while the main player fails and is replaced underneath.
+        self.assertEqual(log['labelAtLoad'], 'CONNECTING')
+        states = [e[0] for e in log['events'] if e[0].startswith('state:')]
+        self.assertEqual(states, ['state:live:LIVE'], log['events'])
+        self.assertEqual(self._batch(log, 'state:'), self._batch(log, 'frame:cam-low'))
 
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
@@ -4353,6 +4392,9 @@ class PopupPosterTests(PopupPosterAssertions, TestCase):
         poster = [b for b in images if Image.open(io.BytesIO(base64.b64decode(b))).size != (1, 1)]
         self.assertEqual(len(poster), 1)
         self.assertIn(f'<img class="poster" alt="" src="data:image/jpeg;base64,{poster[0]}">', html)
+        # #112: not LIVE until a player shows video (see the Selenium tests).
+        self.assertIn('<div class="state">CONNECTING</div>', html)
+        self.assertIn('data-state="connecting"', html)
         self.assertLess(len(base64.b64decode(poster[0])), 4096)
         self.fetch.assert_not_called()
 
@@ -4498,7 +4540,7 @@ class LiveDerivedTests(SimpleTestCase):
             with self.assertRaises(Exception):
                 frames_mod.blurred(bad)
         huge = io.BytesIO()
-        Image.new('L', (8193, 2100)).save(huge, 'PNG')
+        Image.new('L', (1920, 1080)).save(huge, 'PNG')  # not JPEG
         with self.assertRaises(ValueError):
             frames_mod.blurred(huge.getvalue())
 
@@ -4636,6 +4678,17 @@ class LiveWarmTests(SimpleTestCase):
             self._wait_idle(("cam1", views.POSTER_W))
         self.assertNotIn(("cam1", views.POSTER_W), frames_mod._live)
 
+    def test_a_late_caller_does_not_fetch_again(self):
+        # A pop-up that missed the cache, then stalled while another fetch
+        # finished, finds the fresh still under the lock and starts nothing.
+        import time
+        key = ("cam1", 640)
+        frames_mod._live[key] = [time.monotonic(), _checker_jpeg(), 0]
+        fetch = MagicMock()
+        frames_mod.live_warm(key, fetch)
+        self.assertNotIn(key, frames_mod._live_busy)
+        fetch.assert_not_called()
+
 
 def _jpeg(w, h):
     import io
@@ -4665,6 +4718,22 @@ class BlurShapeTests(SimpleTestCase):
         fetch.assert_not_called()
         for w, h in ((1920, 1080), (1080, 1920), (4000, 1000)):
             self.assertTrue(frames_mod.blurred(_jpeg(w, h)), (w, h))
+
+    def test_only_camera_sized_jpegs_are_decoded(self):
+        """Protect stills are JPEG; anything else, or a JPEG over 16 MP, is
+        black before it's decoded (other formats decode at full size)."""
+        import io
+        from PIL import Image
+        png = io.BytesIO()
+        Image.new('L', (1920, 1080), 128).save(png, 'PNG')
+        big = _jpeg(8000, 2100)  # camera shaped, but 16.8 MP
+        self.assertLessEqual(len(big), frames_mod.BLUR_MAX_BYTES)
+        with patch("PIL.Image.Image.convert") as decode:
+            for still in (png.getvalue(), big):
+                with self.assertRaises(ValueError):
+                    frames_mod.blurred(still)
+        decode.assert_not_called()
+        self.assertTrue(frames_mod.blurred(_jpeg(3840, 2160)))
 
 from . import popups as popups_mod  # noqa: E402
 
