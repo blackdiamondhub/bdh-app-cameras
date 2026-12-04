@@ -3081,12 +3081,17 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                          'LIVE comes with the first frame, not before')
         self.assertIn('state:connecting:CONNECTING', states)
         self.assertEqual(states[-1], 'state:live:LIVE', log['events'])
-        # The LIVE after the last CONNECTING comes with the new player's frame.
-        names = [e[0] for e in log['events']]
-        down = len(names) - 1 - names[::-1].index('state:connecting:CONNECTING')
-        back = next(e for e in log['events'][down:] if e[0] == 'state:live:LIVE')
-        frame = next(e for e in log['events'][down:] if e[0].startswith('frame:'))
-        self.assertEqual(back[1], frame[1], log['events'])
+        # The reconnect: the player that showed video is replaced, the label
+        # goes back to CONNECTING, and LIVE returns with the new player's frame.
+        ev = log['events']
+        first = self._batch(log, 'frame:')
+        swap = next(e[1] for e in ev if e[1] > first and e[0] == 'replaced:cam-main')
+        upto = [e[0] for e in ev if e[1] <= swap and e[0].startswith('state:')]
+        self.assertEqual(upto[-1], 'state:connecting:CONNECTING', ev)
+        after = [e for e in ev if e[1] > swap]
+        back = next(e for e in after if e[0].startswith('state:'))
+        frame = next(e for e in after if e[0].startswith('frame:'))
+        self.assertEqual(back, ['state:live:LIVE', frame[1]], ev)
 
     @staticmethod
     def _batch(log, prefix):
