@@ -81,7 +81,7 @@ def _register_streams_with_go2rtc(go2rtc_url, cameras):
     go2rtc restarts (it has no config file, so a restart forgets them).
     """
     wanted = _remember_streams(go2rtc_url, cameras)
-    _sync_streams(go2rtc_url, wanted, wait=PAGE_STREAM_WAIT)
+    _sync_streams(go2rtc_url, wanted)
 
 
 def _remember_streams(go2rtc_url, cameras):
@@ -148,16 +148,23 @@ _keeper_started = False
 KEEPER_INTERVAL = 10
 
 
-def _sync_streams(go2rtc_url, wanted, require_listing=False, wait=None):
+_PAGE_WAIT = object()
+
+
+def _sync_streams(go2rtc_url, wanted, require_listing=False, wait=_PAGE_WAIT):
     """PUT every wanted stream that go2rtc is missing or has a stale source for.
 
-    ``wait`` caps how long the caller spends on it, listing included (a page
-    load renders without a stream rather than hang on a slow companion);
-    None (the keeper) waits for every PUT.
+    ``wait`` caps how long the caller spends on it, listing included, so a
+    request renders or answers without a stream rather than hang on a slow
+    companion. Every caller gets :data:`PAGE_STREAM_WAIT` unless it says
+    otherwise; only the keeper (a background thread) passes None to wait
+    for every PUT.
 
     Returns the number of streams to register, or None when go2rtc couldn't
     be listed and ``require_listing`` is set.
     """
+    if wait is _PAGE_WAIT:
+        wait = PAGE_STREAM_WAIT
     deadline = None if wait is None else time.monotonic() + wait
     try:
         req = urllib.request.Request(f'{go2rtc_url}/api/streams')
@@ -181,7 +188,7 @@ def _sync_streams(go2rtc_url, wanted, require_listing=False, wait=None):
     return len(to_register)
 
 
-PAGE_STREAM_WAIT = 3.0  # s a page load or pop-up waits on go2rtc (the proxy gives up at 30)
+PAGE_STREAM_WAIT = 3.0  # s a request (page, pop-up, talk) waits on go2rtc (the proxy gives up at 30)
 PUT_TIMEOUT = 5
 
 
@@ -258,7 +265,7 @@ def keep_streams_once():
     with _keeper_lock:
         snapshot = {url: dict(streams) for url, streams in _wanted.items()}
     for go2rtc_url, wanted in snapshot.items():
-        n = _sync_streams(go2rtc_url, wanted, require_listing=True)
+        n = _sync_streams(go2rtc_url, wanted, require_listing=True, wait=None)
         if n:
             logger.warning("go2rtc at %s was missing %d stream(s); re-registered", go2rtc_url, n)
 

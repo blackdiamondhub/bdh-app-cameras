@@ -7063,9 +7063,11 @@ class Go2rtcDeadlineTests(SimpleTestCase):
         from cameras import views
         from cameras.pool import Pool
         self.views = views
+        pool = Pool(4, thread_name_prefix="go2rtc-put")
+        self.addCleanup(pool.shutdown)  # else its idle threads count in later thread budgets
         for p in (patch.dict(views._wanted, {}, clear=True),
                   patch("cameras.views.PAGE_STREAM_WAIT", self.WAIT, create=True),
-                  patch("cameras.views._PUT_POOL", Pool(4, thread_name_prefix="go2rtc-put"))):
+                  patch("cameras.views._PUT_POOL", pool)):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self._settle)
@@ -7141,6 +7143,126 @@ class Go2rtcDeadlineTests(SimpleTestCase):
             took = time.monotonic() - t0
         self.assertLess(took, self.WAIT + 0.3, f"inline PUTs took {took:.1f}s")
         self.assertTrue(timeouts and all(t <= self.WAIT for t in timeouts), timeouts)
+
+
+class RequestStreamWaitTests(TestCase):
+    """Every request that registers go2rtc streams answers within
+    PAGE_STREAM_WAIT, however slow the companion: page, pop-up and talk.
+    talk_prepare used to wait for every PUT (the same unbounded wait as the
+    page before e397bcc)."""
+
+    WAIT = 0.3
+    TALKBACK = {'url': 'rtp://192.168.1.135:7004', 'codec': 'opus', 'rate': 24000}
+    CAM = {'name': 'Front Door', 'stream_name': 'front_door', 'camera_id': 'door1',
+           'rtsp_url': 'rtsps://host:7441/abc', 'rtsp_url_low': 'rtsps://host:7441/abc_low',
+           'is_ptz': False, 'ptz_presets': 0, 'has_mic': True, 'has_speaker': True,
+           'talkback': TALKBACK}
+    # view name -> (method, url) that reaches it
+    REQUESTS = {
+        'camera_feed_view': ('get', '/cameras/'),
+        'popup': ('get', '/cameras/popup/door1/'),
+        'talk_prepare': ('post', '/cameras/api/talk/prepare/?camera=door1'),
+    }
+
+    def setUp(self):
+        from cameras import views
+        from cameras.pool import Pool
+        self.views = views
+        sites = [{'id': '1', 'name': 'Test Site', 'host': '192.168.10.1', 'cameras': [self.CAM]}]
+        pool = Pool(4, thread_name_prefix='go2rtc-put')
+        self.addCleanup(pool.shutdown)  # else its idle threads count in later thread budgets
+        for p in (patch.dict(views._wanted, {}, clear=True),
+                  patch('cameras.views.PAGE_STREAM_WAIT', self.WAIT),
+                  patch('cameras.views._PUT_POOL', pool),
+                  patch('cameras.policy.is_admin', return_value=True),
+                  patch('cameras.config.protect_sites', return_value=[{'id': '1', 'name': 'Test Site'}]),
+                  patch('cameras.views.get_protect_cameras', return_value=sites),
+                  patch('cameras.views.refresh_talkback', return_value=self.CAM),
+                  patch('cameras.views._cached_poster', return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self._settle)
+
+    def _settle(self):
+        for _ in range(500):
+            if not self.views._put_inflight:
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
+
+    @staticmethod
+    def _listing():
+        resp = MagicMock()
+        resp.read.return_value = b'{}'
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        return resp
+
+    def test_every_request_path_is_covered(self):
+        """A new view that reaches _sync_streams must be added to REQUESTS."""
+        import ast
+        import inspect
+        from cameras import urls, views
+
+        tree = ast.parse(inspect.getsource(views))
+        calls = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                calls[node.name] = {n.func.id for n in ast.walk(node)
+                                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        reaches = {'_sync_streams'}
+        while True:
+            more = {f for f, called in calls.items() if called & reaches} - reaches
+            if not more:
+                break
+            reaches |= more
+        routed = {p.callback.__name__ for p in urls.urlpatterns}
+        self.assertEqual(reaches & routed, set(self.REQUESTS))
+
+    def test_only_the_keeper_waits_without_a_deadline(self):
+        import ast
+        import inspect
+        from cameras import views
+
+        unbounded = []
+        for node in ast.walk(ast.parse(inspect.getsource(views))):
+            if isinstance(node, ast.FunctionDef):
+                for call in ast.walk(node):
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                            and call.func.id == '_sync_streams'
+                            and any(k.arg == 'wait' for k in call.keywords)):
+                        unbounded.append(node.name)
+        self.assertEqual(unbounded, ['keep_streams_once'])
+
+    def test_slow_companion_doesnt_hold_any_request(self):
+        def put(go2rtc_url, name, srcs, **kw):
+            time.sleep(1.5)
+        with patch('cameras.views.urllib.request.urlopen', return_value=self._listing()), \
+                patch('cameras.views._put_stream', side_effect=put):
+            for view, (method, url) in self.REQUESTS.items():
+                with self.subTest(view=view):
+                    t0 = time.monotonic()
+                    response = getattr(self.client, method)(url)
+                    took = time.monotonic() - t0
+                    self.assertEqual(response.status_code, 200)
+                    self.assertLess(took, self.WAIT + 0.7, f'{view} waited {took:.1f}s')
+                    self._settle()
+
+    def test_unavailable_companion_doesnt_hold_any_request(self):
+        import urllib.error
+
+        def hang(req, timeout=None):
+            time.sleep(min(timeout or 30, 2))
+            raise urllib.error.URLError('timed out')
+        with patch('cameras.views.urllib.request.urlopen', side_effect=hang):
+            for view, (method, url) in self.REQUESTS.items():
+                with self.subTest(view=view):
+                    t0 = time.monotonic()
+                    response = getattr(self.client, method)(url)
+                    took = time.monotonic() - t0
+                    self.assertEqual(response.status_code, 200)
+                    self.assertLess(took, self.WAIT + 0.7, f'{view} waited {took:.1f}s')
+                    self._settle()
 
 
 MANY_SITES = [{"host": f"10.9.1.{i}", "api_key": f"k{i}", "name": f"Site {i}"} for i in range(1, 10)]
