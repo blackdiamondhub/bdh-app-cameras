@@ -20,6 +20,7 @@ NVRS_KEY = "nvrs"
 SITES_TTL = 60
 
 _sites_cache = None  # (monotonic expiry, sites)
+_sites_epoch = 0     # bumped by forget_sites(); a read stores only in its own
 _sites_lock = threading.Lock()
 
 
@@ -77,9 +78,10 @@ def save_nvrs(items):
 
 
 def forget_sites():
-    global _sites_cache
+    global _sites_cache, _sites_epoch
     with _sites_lock:
         _sites_cache = None
+        _sites_epoch += 1
 
 
 def protect_sites():
@@ -97,6 +99,7 @@ def protect_sites():
     with _sites_lock:
         if _sites_cache and _sites_cache[0] > time.monotonic():
             return [dict(s) for s in _sites_cache[1]]
+        epoch = _sites_epoch
     from bdh_sdk import secrets
 
     sites = []
@@ -114,7 +117,10 @@ def protect_sites():
             **_access(n, secrets),
         })
     with _sites_lock:
-        _sites_cache = (time.monotonic() + SITES_TTL, sites)
+        # Not if the NVRs changed while this read them: that list is old
+        # (review of 3a3e809, item 3).
+        if epoch == _sites_epoch:
+            _sites_cache = (time.monotonic() + SITES_TTL, sites)
     return [dict(s) for s in sites]
 
 

@@ -197,19 +197,14 @@ def _register_missing(go2rtc_url, wanted, listing, deadline, require_listing):
 
     # A PUT replaces the stream object and orphans its running producers and
     # viewers, so a stream someone is watching is left alone until it's idle.
-    # A listing taken before a stream's PUT finished doesn't show it: that
-    # stream isn't missing, it's newer than the listing (review of 8fd068a).
-    with _put_lock:
-        fresh = {key for key, at in _put_finished.items() if at >= listing.started}
     to_register = [
         (name, srcs) for name, srcs in wanted.items()
-        if (go2rtc_url, name, _as_sources(srcs)) not in fresh and (
-            name not in existing
-            or (name not in busy and not {_strip_fragment(s) for s in _as_sources(srcs)} <= existing[name]))
+        if name not in existing
+        or (name not in busy and not {_strip_fragment(s) for s in _as_sources(srcs)} <= existing[name])
     ]
-    if to_register:
-        _register(go2rtc_url, to_register, deadline)
-    return len(to_register)
+    if not to_register:
+        return 0
+    return _register(go2rtc_url, to_register, deadline, since=listing.started)
 
 
 PAGE_STREAM_WAIT = 3.0  # s a request (page, pop-up, talk) waits on go2rtc (the proxy gives up at 30)
@@ -263,13 +258,22 @@ def _list_done(go2rtc_url, future, data=None, error=None):
         future.set_result(data)
 
 
-def _register(go2rtc_url, items, deadline):
+def _register(go2rtc_url, items, deadline, since=None):
     """PUT ``items`` [(name, sources)], one PUT per stream however many
-    callers want it at once, and wait for them until ``deadline``."""
+    callers want it at once, and wait for them until ``deadline``.
+
+    ``since`` is when the listing that found them missing was taken: a
+    stream whose PUT finished after that isn't missing, it's newer than the
+    listing. That check and the reservation of the PUT are one critical
+    section, so no PUT can finish between them (review of 3a3e809, item 1).
+    Returns how many of them still needed registering.
+    """
     futures, mine = [], []
     with _put_lock:
         for name, srcs in items:
             key = (go2rtc_url, name, _as_sources(srcs))
+            if since is not None and _put_finished.get(key, -1) >= since:
+                continue
             future = _put_inflight.get(key)
             if future is None:
                 future = _put_inflight[key] = Future()
@@ -284,6 +288,7 @@ def _register(go2rtc_url, items, deadline):
                 # itself: the keeper registers it (it's remembered in _wanted).
                 _put_done(key, future, ok=False)
     futures_wait(futures, timeout=deadline.left())
+    return len(futures)
 
 
 def _put_job(go2rtc_url, key, name, srcs, future):

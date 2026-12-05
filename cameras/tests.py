@@ -6778,6 +6778,10 @@ class ThreadBurstTests(TransactionTestCase):
             self.addCleanup(p.stop)
         budget, bad, served = self._burst(0)
         self.assertEqual(served, 2 * self.REQUESTS)
+        # No thread for the Protect refresh, and a request never fetches
+        # itself (review of 3a3e809, item 2): a pop-up for a camera nobody
+        # has listed yet is unavailable (404), never an error.
+        bad = [r for r in bad if not (r[1] == 404 and "/popup/" in r[0])]
         self.assertEqual(bad, [], f"requests that weren't 200/204: {bad[:5]}")
         self.assertGreater(budget.refused, 0)  # the app did try, and coped
 
@@ -7040,39 +7044,77 @@ class ProtectDeadlineAndPublishTests(SimpleTestCase):
         return [{"name": "A", "stream_name": f"{host}_a", "camera_id": f"{host}-a",
                  "detections": {"supported": ["person"], "enabled": ["person"]}}]
 
-    def test_inline_refresh_keeps_the_callers_deadline(self):
-        # A North-only refresh is running; a caller missing South too waits it
-        # out, then has no thread and refreshes South inline: on what's left
-        # of its own budget, not a fresh one.
+    def test_no_refresh_thread_no_protect_io_in_the_request(self):
+        # Review of 3a3e809, item 2: a requests timeout is per read, so a
+        # request never fetches from Protect itself. With no thread for the
+        # refresh (nor for the site fetches), it answers at once from the
+        # cache: what's cached is ok, the rest unavailable.
         import threading
         from django.core.cache import cache
+        from cameras.pool import Pool
         from cameras.protect_api import CACHE_KEY_PREFIX
-        wait = 0.4
-        self._patch("cameras.protect_api.REFRESH_WAIT", wait)
         cache.set(f"{CACHE_KEY_PREFIX}10.9.0.2", self._cams("10.9.0.2"), 60)
-        entered = threading.Event()
+        fetched_on = []
 
         def fetch(host, api_key, name):
-            if host == "10.9.0.1":
-                entered.set()
-                time.sleep(0.3)
-            else:
-                self.release.wait(2)  # South is slow
+            fetched_on.append(threading.current_thread().name)
             return self._cams(host), True
 
+        no_thread = Pool(1, thread_name_prefix="none")
+        no_thread.try_submit = lambda *a, **k: None
         self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
-        a = threading.Thread(target=get_protect_cameras, name="caller-A")
-        a.start()
-        self.assertTrue(entered.wait(5))
-        cache.delete(f"{CACHE_KEY_PREFIX}10.9.0.2")
+        self._patch("cameras.protect_api.REFRESH_WAIT", 5.0)
+        self._patch("cameras.protect_api._SITE_POOL", no_thread)
         with patch("cameras.protect_api._REFRESHER", MagicMock(**{"try_submit.return_value": None})):
-            t0 = time.monotonic()
             sites = get_protect_cameras()
-            took = time.monotonic() - t0
-        self.release.set()
-        a.join(5)
-        self.assertEqual([s["ok"] for s in sites], [True, False])
-        self.assertLess(took, wait + 0.12, f"waited {took:.2f}s on a {wait}s budget")
+        self.assertNotIn(threading.current_thread().name, fetched_on,
+                         "the request fetched from Protect in its own thread")
+        self.assertEqual(fetched_on, [])
+        self.assertEqual([s["ok"] for s in sites], [False, True])
+        self.assertIsNone(self.protect_api._flight)
+
+    def test_an_nvr_list_read_before_a_change_doesnt_refill_the_cache(self):
+        # Review of 3a3e809, item 3: a caller reads the NVR list, pauses
+        # before its refresh starts; the API key changes and the cache is
+        # cleared. Nothing it fetches with the old key may be cached.
+        import threading
+        from cameras import protect_api
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        real_cache = protect_api.django_cache
+        paused, go = threading.Event(), threading.Event()
+        key = ["old-key"]
+        base = _sites_from_test_settings()
+
+        class PausingCache:
+            def get(self, k, *a, **kw):
+                if threading.current_thread().name == "caller-old" and not paused.is_set():
+                    paused.set()
+                    go.wait(5)
+                return real_cache.get(k, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_cache, name)
+
+        def fetch(host, api_key, name):
+            return [dict(c, camera_id=f"{host}-{api_key}") for c in self._cams(host)], True
+
+        self._patch("cameras.config.protect_sites",
+                    side_effect=lambda: [dict(s, api_key=key[0]) for s in base])
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        self._patch("cameras.protect_api.django_cache", PausingCache())
+        caller = threading.Thread(target=get_protect_cameras, name="caller-old")
+        caller.start()
+        self.assertTrue(paused.wait(5))
+        key[0] = "new-key"
+        clear_cache()
+        go.set()
+        caller.join(5)
+        self.assertFalse(caller.is_alive())
+        self._idle()
+        for host in ("10.9.0.1", "10.9.0.2"):
+            cached = real_cache.get(f"{CACHE_KEY_PREFIX}{host}") or []
+            self.assertNotIn(f"{host}-old-key", [c["camera_id"] for c in cached],
+                             f"{host}: the old NVR list refilled the cache")
 
     def test_failure_that_starts_during_the_scan_answers_the_caller(self):
         # B reads "nothing in flight", then stalls in its cache scan while A
@@ -7169,6 +7211,32 @@ class ProtectDeadlineAndPublishTests(SimpleTestCase):
         self.assertFalse(cleared.is_alive())
         for host in ("10.9.0.1", "10.9.0.2"):
             self.assertIsNone(real_cache.get(f"{CACHE_KEY_PREFIX}{host}"), f"{host} refilled after the clear")
+
+
+class SitesCacheTests(SimpleTestCase):
+    """An NVR list read across a change isn't cached (review of 3a3e809, item 3)."""
+
+    def test_a_read_that_overlaps_forget_sites_isnt_stored(self):
+        import threading
+        from cameras import config
+        reading, go = threading.Event(), threading.Event()
+
+        def nvrs():
+            reading.set()
+            go.wait(5)
+            return [{"id": "1", "host": "10.9.0.1", "name": "Old"}]
+
+        config.forget_sites()
+        self.addCleanup(config.forget_sites)
+        with patch("cameras.config.nvrs", side_effect=nvrs), \
+                patch("bdh_sdk.secrets.get", return_value="key"):
+            t = threading.Thread(target=_real_protect_sites)
+            t.start()
+            self.assertTrue(reading.wait(5))
+            config.forget_sites()  # the NVRs changed while it read them
+            go.set()
+            t.join(5)
+        self.assertIsNone(config._sites_cache, "an old NVR list was cached after forget_sites()")
 
 
 class TrialCleanupTests(SimpleTestCase):
@@ -7366,6 +7434,41 @@ class Go2rtcDeadlineTests(SimpleTestCase):
             b.join(5)
             self._settle()
         self.assertEqual(sorted(puts), ["front_door", "front_door_low"], "B registered them again")
+
+    def test_a_put_that_finishes_before_the_reservation_isnt_sent_again(self):
+        # Review of 3a3e809, item 1: A finds the streams missing, then pauses
+        # before it reserves their PUTs; B lists, PUTs and finishes them.
+        # A, resumed, must not PUT them again.
+        import threading
+        from cameras.deadline import Deadline
+        puts = []
+        a_paused, b_done = threading.Event(), threading.Event()
+        real = self.views._register
+
+        def register(*args, **kwargs):
+            if threading.current_thread().name == "caller-A":
+                a_paused.set()
+                self.assertTrue(b_done.wait(5))
+            return real(*args, **kwargs)
+
+        def put(go2rtc_url, name, srcs, **kw):
+            puts.append(name)
+            return True
+
+        with patch("cameras.views.urllib.request.urlopen", side_effect=lambda *a, **k: self._listing()), \
+                patch("cameras.views._put_stream", side_effect=put), \
+                patch("cameras.views._register", side_effect=register):
+            a = threading.Thread(target=_register_streams_with_go2rtc, name="caller-A",
+                                 args=(self.URL, self.CAMS, Deadline(5)))
+            a.start()
+            self.assertTrue(a_paused.wait(5))
+            _register_streams_with_go2rtc(self.URL, self.CAMS, Deadline(5))  # B, start to finish
+            self.assertEqual(sorted(puts), ["front_door", "front_door_low"])
+            b_done.set()
+            a.join(5)
+            self.assertFalse(a.is_alive())
+            self._settle()
+        self.assertEqual(sorted(puts), ["front_door", "front_door_low"], "A registered them again")
 
 
 class _TrickleGo2rtc:
