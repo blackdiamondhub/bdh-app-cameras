@@ -12,17 +12,23 @@ sampler reads the app's memory.current every <=50 ms. Pass only if:
     $env:PW = <homehub_sudo>
     python tools/ab118/stress21.py [--mix PAGES,POPUPS_EACH,HISTORY,W1/W2/...]
 
-Runs against Mercer Island (homehub.mi). It restarts Cameras through Settings
--> Apps first, so the peak covers only this load. The app version installed
-must equal pyproject's, and the tool must be a clean, pushed commit, so every
-result names the code it measured. Results append to stress21.jsonl here.
+Runs against Mercer Island (homehub.mi). The burst hits a cold app: the
+camera list is read and pinned first, then Cameras is restarted through
+Settings -> Apps, and the burst's first request to the app is the burst
+itself (after an unsigned /_bdh/health readiness poll). The tool must be a
+clean commit reachable from origin now, and the installed version must be
+that commit's pyproject version, so every result names the code it measured.
+Every run, aborted or not, appends one row to stress21.jsonl here (verdict
+pass, fail or unclear) and removes its run directory and generator container.
 
 Tests (POSIX shell + paramiko; not run by app CI):
     python -m unittest discover -s tools/ab118
 """
+import argparse
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -62,9 +68,14 @@ class Hub:
         i.channel.shutdown_write()
         return o.read().decode(), e.read().decode()
 
-    def put_host(self, name, text):
+    def mkdir(self, path):
         sftp = self.c.open_sftp()
-        with sftp.open(f"/tmp/{name}", "w") as f:
+        sftp.mkdir(path, 0o700)
+        sftp.close()
+
+    def put_host(self, path, text):
+        sftp = self.c.open_sftp()
+        with sftp.open(path, "w") as f:
             f.write(text)
         sftp.close()
 
@@ -74,27 +85,72 @@ class Hub:
         return out.strip().splitlines()[-1] if out.strip() else ""
 
 
-def repo_version():
-    with open(os.path.join(REPO, "pyproject.toml"), "rb") as f:
-        return tomllib.load(f)["project"]["version"]
+def _git(*args, check=True):
+    r = subprocess.run(["git", "-C", SRC, *args], capture_output=True, text=True, timeout=60)
+    if check and r.returncode != 0:
+        raise Abort(f"git {' '.join(args)}: {(r.stdout + r.stderr).strip()[:200]}")
+    return r
 
 
 def tool_commit():
-    """The pushed, clean commit this tool runs from, or Abort: a result from
-    local-only or edited code isn't reproducible."""
-    def git(*args):
-        r = subprocess.run(["git", "-C", SRC, *args], capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            raise Abort(f"git {' '.join(args)}: {(r.stdout + r.stderr).strip()[:200]}")
-        return r.stdout.strip()
-    sha = git("rev-parse", "HEAD")
-    dirty = git("status", "--porcelain", "--untracked-files=no", "--", ".")
+    """The clean commit this tool runs from, reachable from a branch on
+    origin as origin is now (ls-remote, not tracking refs that may be stale),
+    or Abort: a result from local-only or edited code isn't reproducible."""
+    sha = _git("rev-parse", "HEAD").stdout.strip()
+    dirty = _git("status", "--porcelain", "--untracked-files=no", "--", ".").stdout.strip()
     if dirty:
         raise Abort(f"tool has uncommitted changes: {dirty[:200]}")
-    git("fetch", "-q", "origin")
-    if not [b for b in git("branch", "-r", "--contains", sha).split() if b.startswith("origin/")]:
-        raise Abort(f"tool commit {sha[:12]} is not pushed to origin")
-    return sha
+    heads = []
+    for line in _git("ls-remote", "--heads", "origin").stdout.splitlines():
+        tip, _, ref = line.partition("\t")
+        heads.append((tip.strip(), ref.strip()))
+    if any(tip == sha for tip, _ in heads):
+        return sha
+    for tip, ref in heads:
+        if _git("cat-file", "-e", tip + "^{commit}", check=False).returncode != 0:
+            if _git("fetch", "-q", "--no-tags", "origin", ref, check=False).returncode != 0:
+                continue
+            tip = _git("rev-parse", "FETCH_HEAD").stdout.strip()
+        if _git("merge-base", "--is-ancestor", sha, tip, check=False).returncode == 0:
+            return sha
+    raise Abort(f"tool commit {sha[:12]} is not reachable from any branch on origin")
+
+
+def commit_version(sha):
+    """The app version in pyproject.toml at the pinned commit (not the
+    working tree, which may hold edits)."""
+    try:
+        return tomllib.loads(_git("show", f"{sha}:pyproject.toml").stdout)["project"]["version"]
+    except (tomllib.TOMLDecodeError, KeyError) as err:
+        raise Abort(f"no version in pyproject.toml at {sha[:12]}: {err}")
+
+
+class Run:
+    """One run's resources on the hub: a private directory under /tmp and a
+    uniquely named generator container, so cleanup removes only its own."""
+
+    def __init__(self, rid=None):
+        self.id = rid or time.strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3)
+        assert re.fullmatch(r"[0-9]{14}-[0-9a-f]{6}", self.id), self.id
+        self.dir = f"/tmp/ab118-{self.id}"
+        self.gen = f"ab118-gen-{self.id}"
+
+    def path(self, name):
+        return f"{self.dir}/{name}"
+
+    def cg_cmd(self):
+        return f"CG118_SAMPLES={self.dir}/samples sh {self.dir}/cg118.sh snap {APP}"
+
+    def cg_load(self):
+        return f"CG118_SAMPLES={self.dir}/samples sh {self.dir}/cg118.sh load {APP} {CG_ROOT} "
+
+    def gen_cmd(self, mode):
+        return f"sh {self.dir}/gen21.sh {APP} {SITE} {self.dir} {self.gen} {mode}"
+
+    def cleanup_cmd(self):
+        return (f"docker rm -f {self.gen} >/dev/null 2>&1; rm -rf {self.dir}; "
+                f"if docker ps -aq --filter name=^{self.gen}$ | grep -q . || [ -e {self.dir} ]; "
+                f"then echo CLEANUP LEFT; else echo CLEANUP OK; fi")
 
 
 # Kernels before 5.19 (homehub.mi runs 5.15) have no memory.peak, so the
@@ -193,8 +249,6 @@ while read k v; do
 done < "$d/pids.events"
 '''
 CG_ROOT = "/sys/fs/cgroup/system.slice"
-CG_CMD = f"sh /tmp/cg118.sh snap {APP}"
-CG_LOAD = f"sh /tmp/cg118.sh load {APP} {CG_ROOT} "
 SAMPLE_MS = 50
 
 
@@ -217,10 +271,9 @@ def parse_cgroup(out):
     return got
 
 
-def cgroup(hub):
+def cgroup(hub, run):
     """The app container's memory counters (see parse_cgroup)."""
-    hub.put_host("cg118.sh", CG_SH)
-    out, _ = hub.sudo(CG_CMD)
+    out, _ = hub.sudo(run.cg_cmd())
     return parse_cgroup(out)
 
 
@@ -324,14 +377,40 @@ STRESS21_PAGES, STRESS21_POPUPS_EACH, STRESS21_HISTORY = 8, 2, 20
 STRESS21_WIDTHS = (160, 320, 640, 1280)
 
 
+MIX_RE = re.compile(r"([1-9][0-9]{0,2}),([1-9][0-9]{0,2}),([1-9][0-9]{0,2}),([1-9][0-9]{1,3}(?:/[1-9][0-9]{1,3})*)")
+MIX_MAX = {"pages": 64, "popups_each": 8, "history": 128}
+
+
+def parse_mix(spec):
+    """"pages,popups_each,history,w1/w2/..." -> a mix dict, or ValueError.
+    Every count is at least 1 (the gate needs some 200 of each kind) and
+    capped; widths are 16-4096, distinct."""
+    m = MIX_RE.fullmatch(spec or "")
+    if not m:
+        raise ValueError(f"--mix must be PAGES,POPUPS_EACH,HISTORY,W1/W2/..., got {spec!r}")
+    mix = {"pages": int(m.group(1)), "popups_each": int(m.group(2)), "history": int(m.group(3)),
+           "widths": tuple(int(x) for x in m.group(4).split("/"))}
+    for k, cap in MIX_MAX.items():
+        if mix[k] > cap:
+            raise ValueError(f"--mix {k} {mix[k]} > {cap}")
+    w = mix["widths"]
+    if len(w) > 8 or len(set(w)) != len(w) or not all(16 <= x <= 4096 for x in w):
+        raise ValueError(f"--mix widths must be 1-8 distinct values in 16-4096, got {w}")
+    return mix
+
+
 def set_mix(spec):
-    """--mix "pages,popups_each,history,w1/w2/..." sizes a smaller or larger
-    burst, e.g. to find where the app starts refusing threads. The mix is
-    recorded with the result."""
+    """Size a smaller or larger burst (see parse_mix), e.g. to find where the
+    app starts refusing threads. The mix is recorded with the result."""
     global STRESS21_PAGES, STRESS21_POPUPS_EACH, STRESS21_HISTORY, STRESS21_WIDTHS
-    p, u, h, w = spec.split(",")
-    STRESS21_PAGES, STRESS21_POPUPS_EACH, STRESS21_HISTORY = int(p), int(u), int(h)
-    STRESS21_WIDTHS = tuple(int(x) for x in w.split("/"))
+    mix = parse_mix(spec)
+    STRESS21_PAGES, STRESS21_POPUPS_EACH, STRESS21_HISTORY = mix["pages"], mix["popups_each"], mix["history"]
+    STRESS21_WIDTHS = mix["widths"]
+
+
+def current_mix():
+    return {"pages": STRESS21_PAGES, "popups_each": STRESS21_POPUPS_EACH,
+            "history": STRESS21_HISTORY, "widths": list(STRESS21_WIDTHS)}
 
 
 # Local evidence, one JSON line per run (git-ignored).
@@ -341,7 +420,7 @@ import json, os, re, sys, threading, time, urllib.error, urllib.request
 from bdh_sdk import runtime, identity
 runtime.setup()
 from django.urls import reverse
-site = sys.argv[1]
+site, mode = sys.argv[1], sys.argv[2]
 port = os.environ.get("BDH_PORT", "8000")
 who = {"u": "ab118", "n": "ab118 stress21", "staff": True}
 
@@ -359,10 +438,25 @@ def call(path, body=False):
         return (got, "") if body else got
 
 page = reverse("cameras") + "?site=" + site
-status, html = call(page, body=True)
-roster = sorted(set(re.findall(r'class="cam-card[^"]*"[^>]*data-camera-id="([^"]+)"', html)))
-if status != 200 or not roster:
-    print(json.dumps({"error": "no roster", "status": status, "roster": roster}))
+if mode == "discover":  # before the restart: this page load warms the old process only
+    status, html = call(page, body=True)
+    roster = sorted(set(re.findall(r'class="cam-card[^"]*"[^>]*data-camera-id="([^"]+)"', html)))
+    print(json.dumps({"roster": roster, "status": status}))
+    sys.exit(0)
+with open(sys.argv[3]) as f:
+    roster = json.load(f)
+# Wait for the restarted app on the unsigned health probe (no app code),
+# so the burst is the first work it does.
+for _ in range(180):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%s/_bdh/health" % port, timeout=2) as r:
+            if r.status == 200:
+                break
+    except Exception:
+        pass
+    time.sleep(0.5)
+else:
+    print(json.dumps({"error": "app not healthy", "roster": roster}))
     sys.exit(0)
 now = int(time.time())
 jobs = [("page", page) for _ in range(@PAGES@)]
@@ -404,15 +498,17 @@ def stress21_py():
         .replace("@WIDTHS@", repr(STRESS21_WIDTHS)).replace("@HISTORY@", str(STRESS21_HISTORY))
 
 
-def stress21_ok(before, after, res):
-    """The request half of the gate: the roster came from the page, exactly the planned jobs
-    ran, every page and pop-up 200, live stills 200/204/503 and history
-    200/503 (a full worker pool answers 503 at once, by design; some of each
-    must be 200), never a 500 or an error; then the cgroup gate."""
+def stress21_ok(before, after, res, pinned):
+    """The request half of the gate: the burst used the camera list pinned
+    before the restart, exactly the planned jobs ran, every page and pop-up
+    200, live stills 200/204/503 and history 200/503 (a full worker pool
+    answers 503 at once, by design; some of each must be 200), never a 500
+    or an error; then the cgroup gate."""
     errs = []
     roster, results = res.get("roster") or [], res.get("results") or {}
-    if res.get("error") or not roster:
-        return [f"no roster from the page: {res!r}"[:300]] + cg_errors(before, after)
+    if res.get("error") or not roster or roster != pinned:
+        return [f"burst didn't run on the pinned camera list {pinned!r}: {res!r}"[:300]] \
+            + cg_errors(before, after)
     n = len(roster)
     want = {"page": STRESS21_PAGES, "popup": STRESS21_POPUPS_EACH * n,
             "live": len(STRESS21_WIDTHS) * n, "history": STRESS21_HISTORY}
@@ -435,69 +531,123 @@ def stress21_ok(before, after, res):
 # app's 128-pid cgroup and starve the app it is measuring (an in-app
 # generator once filled pids 128/128 by itself).
 GEN21_SH = r'''#!/bin/sh
-app="$1"; site="$2"
-img=$(docker inspect -f '{{.Config.Image}}' "$app")
-env=$(mktemp); chmod 600 "$env"
+# usage: gen21.sh <app> <site> <run dir> <container name> discover|burst
+app="$1"; site="$2"; dir="$3"; name="$4"; mode="$5"
+img=$(docker inspect -f '{{.Config.Image}}' "$app") || exit 1
+env="$dir/gen.env"; : > "$env"; chmod 600 "$env"
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$app" | grep -E '^BDH_[A-Z_]*=' > "$env"
-docker run --rm --name ab118-gen21 --network "container:$app" --env-file "$env" --tmpfs /tmp --tmpfs /data \
-  -v /tmp/stress21.py:/opt/stress21.py:ro -w /tmp --entrypoint python "$img" /opt/stress21.py "$site"
+docker run --rm --name "$name" --network "container:$app" --env-file "$env" --tmpfs /tmp --tmpfs /data \
+  -v "$dir/stress21.py:/opt/stress21.py:ro" -v "$dir/roster.json:/opt/roster.json:ro" -w /tmp \
+  --entrypoint python "$img" /opt/stress21.py "$site" "$mode" /opt/roster.json
 rc=$?; rm -f "$env"; exit $rc
 '''
 
 
-def stress21():
-    """Restart Cameras through the supervisor, run the stress load, gate it."""
-    commit = tool_commit()
-    want = repo_version()
-    hub = Hub()
-    if hub.version() != want:
-        raise Abort(f"cameras is {hub.version()!r} on the hub, not this checkout's {want}")
-    restart_app(hub)
-    for _ in range(60):
-        if hub.version() == want:
-            break
-        time.sleep(2)
-    else:
-        raise Abort("cameras did not come back after the stress restart")
-    time.sleep(5)
-    hub.put_host("stress21.py", stress21_py())
-    hub.put_host("gen21.sh", GEN21_SH)
-    before = cgroup(hub)
-    out, err = hub.sudo(CG_LOAD + f"sh /tmp/gen21.sh {APP} {SITE}", timeout=180)
-    if "CG118 SAMPLER NOT READY" in out:
-        raise Abort("stress21: memory.current could not be sampled, so the load didn't run (unclear)")
-    try:
-        res = json.loads(out.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        raise Abort(f"stress21: unreadable reply {(out + err)[-300:]!r}")
-    after = cgroup(hub)
-    errs = stress21_ok(before, after, res)
-    out2, _ = hub.sudo(f"docker inspect -f '{{{{json .Config.Labels}}}}' {APP}")
-    try:
-        labels = json.loads(out2.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        labels = {}
-    data = {"tool_commit": commit, "version": want,
-            "mix": {"pages": STRESS21_PAGES, "popups_each": STRESS21_POPUPS_EACH,
-                    "widths": STRESS21_WIDTHS, "history": STRESS21_HISTORY},
-            "git_sha": labels.get("org.opencontainers.image.revision"),
-            "before": before, "after": after, "headroom": MEM_LIMIT - after["peak"],
-            "roster": res.get("roster"), "results": res.get("results"), "secs": res.get("secs"),
-            "errors": errs, "verdict": "pass" if not errs else "fail"}
-    with open(STRESS21, "a") as f:
+def write_row(data, path=None):
+    with open(path or STRESS21, "a") as f:
         f.write(json.dumps(data) + "\n")
-    hub.sudo(f"rm -f /tmp/cg118.sh /tmp/cg118.samples /tmp/cg118.samples.ms /tmp/cg118.samples.stop "
-             f"/tmp/cg118.samples.fail /tmp/cg118.samples.ready /tmp/cg118.samples.inst "
-             f"/tmp/cg118.samples.ifail /tmp/stress21.py /tmp/gen21.sh; docker rm -f ab118-gen21 2>/dev/null || true")
-    print("stress21:", data["verdict"], "peak", after["peak"], "headroom", data["headroom"],
-          "samples", after.get("samples"), "in", after.get("load_ms"), "ms",
-          "pids_events", before.get("pids_events"), "->", after.get("pids_events"),
-          "roster", len(res.get("roster") or []), "secs", res.get("secs"), errs or "ok", flush=True)
+
+
+def _last_json(out, err, what):
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Abort(f"{what}: unreadable reply {(out + err)[-300:]!r}")
+
+
+def stress21():
+    """Pin the camera list, restart Cameras through the supervisor, run the
+    burst against the cold app and gate it. Always writes one evidence row
+    and removes the run's files and generator container."""
+    run = Run()
+    data = {"run": run.id, "tool_commit": None, "version": None, "start": "cold",
+            "mix": current_mix(), "verdict": "unclear"}
+    hub = None
+    try:
+        data["tool_commit"] = commit = tool_commit()
+        data["version"] = want = commit_version(commit)
+        hub = Hub()
+        got = hub.version()
+        if got != want:
+            raise Abort(f"cameras is {got!r} on the hub, not {want} (pyproject at {commit[:12]})")
+        hub.mkdir(run.dir)
+        hub.put_host(run.path("cg118.sh"), CG_SH)
+        hub.put_host(run.path("gen21.sh"), GEN21_SH)
+        hub.put_host(run.path("stress21.py"), stress21_py())
+        hub.put_host(run.path("roster.json"), "[]")
+        found = _last_json(*hub.sudo(run.gen_cmd("discover"), timeout=120), "discover")
+        roster = found.get("roster") or []
+        if found.get("status") != 200 or not roster:
+            raise Abort(f"no camera list from the page: {found!r}"[:300])
+        data["roster"] = roster
+        hub.put_host(run.path("roster.json"), json.dumps(roster))
+        restart_app(hub)
+        for _ in range(60):
+            if hub.version() == want:
+                break
+            time.sleep(2)
+        else:
+            raise Abort("cameras did not come back after the restart")
+        before = cgroup(hub, run)
+        out, err = hub.sudo(run.cg_load() + run.gen_cmd("burst"), timeout=240)
+        if "CG118 SAMPLER NOT READY" in out:
+            raise Abort("memory.current could not be sampled, so the load didn't run")
+        res = _last_json(out, err, "burst")
+        after = cgroup(hub, run)
+        errs = stress21_ok(before, after, res, roster)
+        out2, _ = hub.sudo(f"docker inspect -f '{{{{json .Config.Labels}}}}' {APP}")
+        try:
+            labels = json.loads(out2.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            labels = {}
+        data.update({"git_sha": labels.get("org.opencontainers.image.revision"),
+                     "before": before, "after": after, "headroom": MEM_LIMIT - after["peak"],
+                     "results": res.get("results"), "secs": res.get("secs"),
+                     "errors": errs, "verdict": "pass" if not errs else "fail"})
+    except BaseException as err:
+        data.update({"verdict": "unclear", "error": f"{type(err).__name__}: {err}"[:500]})
+        raise
+    finally:
+        if hub is not None:
+            try:
+                out, _ = hub.sudo(run.cleanup_cmd())
+                data["cleanup"] = "ok" if "CLEANUP OK" in out else f"left: {out.strip()[-200:]!r}"
+            except Exception as err:
+                data["cleanup"] = f"failed: {err}"[:300]
+        write_row(data)
+        after = data.get("after") or {}
+        print("stress21:", data["verdict"], data.get("error") or "", "peak", after.get("peak"),
+              "headroom", data.get("headroom"), "samples", after.get("samples"), "in",
+              after.get("load_ms"), "ms", "pids_events", (data.get("before") or {}).get("pids_events"),
+              "->", after.get("pids_events"), "roster", len(data.get("roster") or []), "secs",
+              data.get("secs"), "cleanup", data.get("cleanup"), data.get("errors") or "", flush=True)
     return data
 
 
+def parse_args(argv):
+    ap = argparse.ArgumentParser(prog="stress21.py", allow_abbrev=False,
+                                 description="Cold-start stress gate for Cameras on homehub.mi.")
+    ap.add_argument("--mix", help="PAGES,POPUPS_EACH,HISTORY,W1/W2/... (default 8,2,20,160/320/640/1280)")
+    args = ap.parse_args(argv)
+    if args.mix is not None:
+        try:
+            parse_mix(args.mix)
+        except ValueError as err:
+            ap.error(str(err))
+    return args
+
+
+def main(argv=None):
+    """Validate every argument before anything touches the hub."""
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.mix is not None:
+        set_mix(args.mix)
+    return 0 if stress21()["verdict"] == "pass" else 1
+
+
 if __name__ == "__main__":
-    args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-    if "--mix" in args:
-        set_mix(args["--mix"])
-    sys.exit(0 if stress21()["verdict"] == "pass" else 1)
+    try:
+        sys.exit(main())
+    except Abort as err:
+        print("stress21: unclear:", err, file=sys.stderr)
+        sys.exit(2)

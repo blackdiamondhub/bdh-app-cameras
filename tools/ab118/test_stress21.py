@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -79,11 +80,14 @@ class CgroupRule(unittest.TestCase):
         self.assertEqual(s21.instance_errors(GOOD, GOOD), [])
 
 
+PINNED = ["c1", "c2", "c3"]
+
+
 class RequestRule(unittest.TestCase):
     """The request half: the real mix, every page and pop-up 200, never a 500."""
 
     def res(self, **over):
-        roster = ["c1", "c2", "c3"]
+        roster = list(PINNED)
         n, w = len(roster), len(s21.STRESS21_WIDTHS)
         results = {"page": [200] * s21.STRESS21_PAGES, "popup": [200] * (s21.STRESS21_POPUPS_EACH * n),
                    "live": [200] * (w * n - 2) + [204, 503],
@@ -92,7 +96,7 @@ class RequestRule(unittest.TestCase):
         return {"roster": roster, "results": results}
 
     def test_good_load_passes(self):
-        self.assertEqual(s21.stress21_ok(GOOD, dict(GOOD, peak=150 << 20), self.res()), [])
+        self.assertEqual(s21.stress21_ok(GOOD, dict(GOOD, peak=150 << 20), self.res(), PINNED), [])
 
     def test_any_500_or_error_fails(self):
         n = s21.STRESS21_POPUPS_EACH * 3
@@ -101,18 +105,22 @@ class RequestRule(unittest.TestCase):
                      {"page": [200] * (s21.STRESS21_PAGES - 1) + [503]},
                      {"live": [200] * (w - 1) + [500]},
                      {"history": [200] * (s21.STRESS21_HISTORY - 1) + ["error: timed out"]}):
-            self.assertTrue(s21.stress21_ok(GOOD, GOOD, self.res(**over)), over)
+            self.assertTrue(s21.stress21_ok(GOOD, GOOD, self.res(**over), PINNED), over)
 
     def test_missing_jobs_or_roster_fail(self):
-        self.assertTrue(s21.stress21_ok(GOOD, GOOD, self.res(page=[200])))
-        self.assertTrue(s21.stress21_ok(GOOD, GOOD, {"error": "no roster", "roster": []}))
+        self.assertTrue(s21.stress21_ok(GOOD, GOOD, self.res(page=[200]), PINNED))
+        self.assertTrue(s21.stress21_ok(GOOD, GOOD, {"error": "no roster", "roster": []}, PINNED))
         w = len(s21.STRESS21_WIDTHS) * 3
-        self.assertTrue(s21.stress21_ok(GOOD, GOOD, self.res(live=[503] * w)))  # nothing served
+        self.assertTrue(s21.stress21_ok(GOOD, GOOD, self.res(live=[503] * w), PINNED))  # nothing served
+
+    def test_a_burst_on_another_camera_list_fails(self):
+        """The burst must use the list pinned before the restart."""
+        self.assertTrue(s21.stress21_ok(GOOD, GOOD, self.res(), ["c1", "c2", "c4"]))
 
     def test_cgroup_gate_applies(self):
         for after in (dict(GOOD, pids_events=1), dict(GOOD, oom_kill=1), dict(GOOD, peak=s21.MEM_LIMIT),
                       dict(GOOD, sampler_ready=0), dict(GOOD, container="abd"), dict(GOOD, read_failures=1)):
-            self.assertTrue(s21.stress21_ok(GOOD, after, self.res()), after)
+            self.assertTrue(s21.stress21_ok(GOOD, after, self.res(), PINNED), after)
 
     def test_load_script_formats_and_follows_the_mix(self):
         code = s21.stress21_py()
@@ -131,17 +139,18 @@ class RequestRule(unittest.TestCase):
         self.assertIn("for i in range(7)", code)
         res = {"roster": ["c1"], "results": {"page": [200] * 3, "popup": [200], "live": [200, 200],
                                              "history": [200] * 7}}
-        self.assertEqual(s21.stress21_ok(GOOD, GOOD, res), [])
+        self.assertEqual(s21.stress21_ok(GOOD, GOOD, res, ["c1"]), [])
 
     def test_generator_runs_outside_the_app(self):
         """Its threads must not count against the app's pid cgroup."""
         self.assertIn("--network \"container:$app\"", s21.GEN21_SH)
         self.assertNotIn("docker exec", s21.GEN21_SH)
         self.assertIn("timeout=30", s21.STRESS21_TEMPLATE)
+        self.assertIn('--name "$name"', s21.GEN21_SH)
         self.assertIn("gate.abort()", s21.STRESS21_TEMPLATE)
         bad = self.res()
         bad["results"]["generator"] = ["error: can't start new thread"]
-        self.assertTrue(s21.stress21_ok(GOOD, GOOD, bad))
+        self.assertTrue(s21.stress21_ok(GOOD, GOOD, bad, PINNED))
 
 
 @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
@@ -174,6 +183,8 @@ class CgroupProbe(unittest.TestCase):
             self.write(name, text)
         self.script = os.path.join(d, "cg118.sh")
         open(self.script, "w").write(s21.CG_SH)
+        self.run = s21.Run()
+        self.run.dir = d
         self.env = dict(os.environ, CG118_SAMPLES=os.path.join(d, "samples"),
                         PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"])
 
@@ -187,15 +198,14 @@ class CgroupProbe(unittest.TestCase):
             f.write(text)
 
     def sh(self, cmd):
-        line = s21.sudo_line(cmd.replace("/tmp/cg118.sh", self.script)
-                               .replace(s21.CG_ROOT, os.path.join(self.d, "cg")))
+        line = s21.sudo_line(cmd.replace(s21.CG_ROOT, os.path.join(self.d, "cg")))
         prefix = "sudo -S -p '' "
         self.assertTrue(line.startswith(prefix))
         return subprocess.run(line[len(prefix):], shell=True, executable=shutil.which("sh"),
                               capture_output=True, text=True, env=self.env).stdout
 
     def snap(self):
-        return s21.parse_cgroup(self.sh(s21.CG_CMD + " " + os.path.join(self.d, "cg")))
+        return s21.parse_cgroup(self.sh(self.run.cg_cmd() + " " + os.path.join(self.d, "cg")))
 
     def test_the_probe_reads_counters_through_the_real_command_boundary(self):
         got = self.snap()
@@ -206,7 +216,8 @@ class CgroupProbe(unittest.TestCase):
         self.assertEqual(got["container"], "abc123")
         self.assertEqual(got["instance"], "abc123@2026-12-05T02:00:00.123456789Z@true")
         # Nothing in the hub-side command is left for the outer shell to expand.
-        self.assertNotIn("$", s21.CG_CMD + s21.CG_LOAD)
+        run = s21.Run()
+        self.assertNotIn("$", run.cg_cmd() + run.cg_load() + run.gen_cmd("burst"))
         with self.assertRaises(s21.Abort):
             s21.parse_cgroup("peak\nlimit 5\n")
 
@@ -214,7 +225,7 @@ class CgroupProbe(unittest.TestCase):
         cur = os.path.join(self.scope, "memory.current")
         load = (f"sh -c 'sleep 0.3; echo 150000000 > {cur}; sleep 0.3; "
                 f"echo 2000 > {cur}; sleep 0.3; echo LOAD-OUT'")
-        out = self.sh(s21.CG_LOAD + load)
+        out = self.sh(self.run.cg_load() + load)
         self.assertEqual(out.strip().splitlines()[-1], "LOAD-OUT")
         got = self.snap()
         self.assertEqual(got["current"], 2000)
@@ -225,7 +236,7 @@ class CgroupProbe(unittest.TestCase):
 
     def test_a_kernel_peak_wins_when_it_is_higher(self):
         self.write("memory.peak", "180000000\n")
-        self.sh(s21.CG_LOAD + "true")
+        self.sh(self.run.cg_load() + "true")
         got = self.snap()
         self.assertEqual((got["kernel_peak"], got["peak"]), (180000000, 180000000))
 
@@ -237,7 +248,7 @@ class CgroupProbe(unittest.TestCase):
     def test_an_intermittent_read_failure_with_a_good_final_read_fails(self):
         cur = os.path.join(self.scope, "memory.current")
         load = f"sh -c 'sleep 0.2; mv {cur} {cur}.x; sleep 0.2; mv {cur}.x {cur}; sleep 0.2'"
-        self.sh(s21.CG_LOAD + load)
+        self.sh(self.run.cg_load() + load)
         got = self.snap()
         self.assertGreater(got["read_failures"], 0)
         self.assertEqual(got["current"], 1000)
@@ -248,7 +259,7 @@ class CgroupProbe(unittest.TestCase):
         """`read` fails on a value with no newline
         even though $v holds digits; that is a failed read, not a sample."""
         self.write("memory.current", "1000")
-        self.sh(s21.CG_LOAD + "sleep 0.3")
+        self.sh(self.run.cg_load() + "sleep 0.3")
         self.write("memory.current", "1000\n")
         got = self.snap()
         self.assertNotIn("sampled", got)
@@ -272,7 +283,7 @@ class CgroupProbe(unittest.TestCase):
         before = self.snap()
         load = (f"sh -c 'sleep 0.6; echo abc123@2026-12-05T02:00:00.123456789Z@false > {self.inst}; sleep 0.6; "
                 f"echo abc123@2026-12-05T03:00:00.5Z@true > {self.inst}; sleep 0.6'")
-        self.sh(s21.CG_LOAD + load)
+        self.sh(self.run.cg_load() + load)
         after = self.snap()
         self.assertEqual(after["container"], before["container"])
         self.assertGreaterEqual(after["instances_seen"], 2)
@@ -285,14 +296,14 @@ class CgroupProbe(unittest.TestCase):
         before = self.snap()
         load = (f"sh -c 'sleep 0.6; echo abc123@2026-12-05T02:00:00.123456789Z@false > {self.inst}; sleep 0.6; "
                 f"echo abc123@2026-12-05T02:00:00.123456789Z@true > {self.inst}; sleep 0.6'")
-        self.sh(s21.CG_LOAD + load)
+        self.sh(self.run.cg_load() + load)
         after = self.snap()
         self.assertEqual(after["instance"], before["instance"])
         errs = s21.instance_errors(before, after)
         self.assertTrue(any("during the load" in e for e in errs), errs)
         # An undisturbed load passes this check.
         before = self.snap()
-        self.sh(s21.CG_LOAD + "sleep 0.8")
+        self.sh(self.run.cg_load() + "sleep 0.8")
         after = self.snap()
         self.assertEqual(s21.instance_errors(before, after), [])
         self.assertEqual((after["instances_seen"], after["instance_failures"]), (1, 0))
@@ -300,7 +311,7 @@ class CgroupProbe(unittest.TestCase):
         # docker can't say: unclear, not a pass.
         before = self.snap()
         os.remove(self.inst)
-        self.sh(s21.CG_LOAD + "sleep 0.6")
+        self.sh(self.run.cg_load() + "sleep 0.6")
         self.set_instance("abc123@2026-12-05T02:00:00.123456789Z@true")
         after = self.snap()
         self.assertTrue(s21.instance_errors(before, after))
@@ -311,7 +322,7 @@ class CgroupProbe(unittest.TestCase):
         self.snap()
         open(self.hold, "w").close()
         self.addCleanup(lambda: os.path.exists(self.hold) and os.remove(self.hold))
-        self.sh(s21.CG_LOAD + "sleep 0.3")
+        self.sh(self.run.cg_load() + "sleep 0.3")
         got = self.snap()
         gap = got["load_ms"] / (got["samples"] - 1)
         self.assertLess(got["load_ms"], 800, got)
@@ -346,7 +357,7 @@ class CgroupProbe(unittest.TestCase):
             f'while ! grep -qx 210000000 {s} 2>/dev/null && [ $n -lt 50 ]; do n=$((n+1)); sleep 0.01; done\n'
             f'echo 2000 > {cur}; : > {done}\n')
         before = self.snap()
-        self.sh(s21.CG_LOAD + "sh " + load)
+        self.sh(self.run.cg_load() + "sh " + load)
         after = self.snap()
         self.assertEqual(after["current"], 2000)
         self.assertEqual(after.get("sampled"), 210000000, "the spike at the start of the load wasn't sampled")
@@ -359,7 +370,7 @@ class CgroupProbe(unittest.TestCase):
         ran = os.path.join(self.d, "ran")
         os.rename(cur, cur + ".x")
         self.env["CG118_READY_WAIT"] = "10"
-        out = self.sh(s21.CG_LOAD + "touch " + ran)
+        out = self.sh(self.run.cg_load() + "touch " + ran)
         os.rename(cur + ".x", cur)
         self.assertIn("CG118 SAMPLER NOT READY", out)
         self.assertFalse(os.path.exists(ran), "the load ran without a memory sample")
@@ -378,6 +389,7 @@ class CgroupProbe(unittest.TestCase):
             self.snap()
 
 
+
 SNAP = ("current 10\nsampled 12\nsampler_ready 1\nsamples 80\nread_failures 0\nload_ms 3000\n"
         "limit 201326592\ncontainer abc123\ninstance abc123@2026-12-05T02:00:00.123456789Z@true\n"
         "during_instance abc123@2026-12-05T02:00:00.123456789Z@true\ninstance_checks 12\n"
@@ -385,80 +397,274 @@ SNAP = ("current 10\nsampled 12\nsampler_ready 1\nsamples 80\nread_failures 0\nl
 
 
 class FakeHub:
-    def __init__(self, version, restart="RESTART 302 ['Restarted.']\n"):
-        self.v, self.restart, self.cmds, self.files = version, restart, [], {}
+    """Records every command and file in order. `fail` names a step whose
+    reply is garbage, to abort the run there."""
+
+    def __init__(self, version, restart="RESTART 302 ['Restarted.']\n", fail=None, roster=("c1", "c2")):
+        self.v, self.restart, self.fail, self.roster = version, restart, fail, list(roster)
+        self.log, self.files, self.dirs = [], {}, []
 
     def version(self):
         return self.v
 
-    def put_host(self, name, text):
-        self.files[name] = text
+    def mkdir(self, path):
+        self.dirs.append(path)
+        self.log.append(("mkdir", path))
+
+    def put_host(self, path, text):
+        self.files[path] = text
+        self.log.append(("put", path))
+
+    def step(self, cmd):
+        if "manage.py shell" in cmd:
+            return "restart"
+        if "cleanup" in cmd or "docker rm -f" in cmd:
+            return "cleanup"
+        if "cg118.sh load" in cmd:
+            return "burst"
+        if "cg118.sh snap" in cmd:
+            return "snap"
+        if "gen21.sh" in cmd and cmd.endswith(" discover"):
+            return "discover"
+        return "other"
 
     def sudo(self, cmd, stdin="", timeout=90):
-        self.cmds.append((cmd, stdin))
-        if "manage.py shell" in cmd:
+        step = self.step(cmd)
+        self.log.append((step, cmd, stdin))
+        if step == self.fail:
+            return "garbage\n", "boom"
+        if step == "restart":
             return self.restart, ""
-        if cmd == s21.CG_CMD:
+        if step == "snap":
             return SNAP, ""
-        if cmd.startswith(s21.CG_LOAD):
-            res = {"roster": ["c1"], "results": {
-                "page": [200] * s21.STRESS21_PAGES, "popup": [200] * s21.STRESS21_POPUPS_EACH,
-                "live": [200] * len(s21.STRESS21_WIDTHS), "history": [200] * s21.STRESS21_HISTORY}, "secs": 1}
+        if step == "cleanup":
+            return "CLEANUP OK\n", ""
+        if step == "discover":
+            return json.dumps({"roster": self.roster, "status": 200}) + "\n", ""
+        if step == "burst":
+            pinned = json.loads([v for k, v in self.files.items() if k.endswith("/roster.json")][-1])
+            n = len(pinned)
+            res = {"roster": pinned, "results": {
+                "page": [200] * s21.STRESS21_PAGES, "popup": [200] * s21.STRESS21_POPUPS_EACH * n,
+                "live": [200] * len(s21.STRESS21_WIDTHS) * n, "history": [200] * s21.STRESS21_HISTORY}, "secs": 1}
             return json.dumps(res) + "\n", ""
         return "", ""
 
+    def steps(self):
+        return [e[0] for e in self.log]
 
-class Run(unittest.TestCase):
-    """stress21(): pinned to a pushed commit and the checkout's version, the
-    restart through Settings -> Apps (the supervisor), one evidence line."""
 
-    def go(self, hub):
+class RunFlow(unittest.TestCase):
+    """stress21(): pinned to a commit and its version, the camera list pinned
+    before a restart through Settings -> Apps, run-scoped files, always one
+    evidence row and a cleanup."""
+
+    def go(self, hub, commit=lambda: "f" * 40, version=lambda sha: "9.9.9b1"):
         d = tempfile.mkdtemp()
-        out = os.path.join(d, "s.jsonl")
-        with mock.patch.object(s21, "Hub", lambda: hub), mock.patch.object(s21, "STRESS21", out), \
-                mock.patch.object(s21, "tool_commit", lambda: "f" * 40), \
-                mock.patch.object(s21, "repo_version", lambda: "9.9.9b1"), \
+        self.out = os.path.join(d, "s.jsonl")
+        with mock.patch.object(s21, "Hub", lambda: hub), mock.patch.object(s21, "STRESS21", self.out), \
+                mock.patch.object(s21, "tool_commit", commit), \
+                mock.patch.object(s21, "commit_version", version), \
                 mock.patch.object(s21.time, "sleep", lambda s: None), mock.patch("builtins.print"):
-            data = s21.stress21()
-        return data, out
+            return s21.stress21()
 
-    def test_a_good_run_restarts_through_settings_and_records_one_line(self):
+    def rows(self):
+        with open(self.out) as f:
+            return [json.loads(l) for l in f]
+
+    def test_a_good_run_pins_the_cameras_before_a_cold_restart(self):
         hub = FakeHub("9.9.9b1")
-        data, out = self.go(hub)
-        self.assertEqual(data["verdict"], "pass", data["errors"])
-        cmds = [c for c, _ in hub.cmds]
-        self.assertFalse([c for c in cmds if "docker restart" in c])
-        shell = [i for c, i in hub.cmds if "manage.py shell" in c]
-        self.assertEqual(len(shell), 1)
-        self.assertIn("hub_settings_app_restart", shell[0])
-        self.assertIn('args=["cameras"]', shell[0])
-        load = [c for c in cmds if c.startswith(s21.CG_LOAD)][0]
-        self.assertTrue(load.endswith(f"{s21.APP} {s21.SITE}"))
-        self.assertEqual(hub.files["stress21.py"], s21.stress21_py())
-        with open(out) as f:
-            rows = [json.loads(l) for l in f]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["tool_commit"], rows[0]["version"]), ("f" * 40, "9.9.9b1"))
+        data = self.go(hub)
+        self.assertEqual(data["verdict"], "pass", data.get("errors"))
+        steps = hub.steps()
+        # discover, then restart, then the burst; nothing between the
+        # restart and the burst touches the app's code.
+        self.assertLess(steps.index("discover"), steps.index("restart"))
+        self.assertLess(steps.index("restart"), steps.index("burst"))
+        between = steps[steps.index("restart") + 1:steps.index("burst")]
+        self.assertEqual(set(between), {"snap"}, between)
+        self.assertEqual(steps[-1], "cleanup")
+        restart = [e for e in hub.log if e[0] == "restart"]
+        self.assertEqual(len(restart), 1)
+        self.assertIn("hub_settings_app_restart", restart[0][2])
+        self.assertIn('args=["cameras"]', restart[0][2])
+        self.assertFalse([e for e in hub.log if len(e) > 2 and "docker restart" in e[1]])
+        burst = [e[1] for e in hub.log if e[0] == "burst"][0]
+        self.assertTrue(burst.endswith(" burst"))
+        self.assertIn(f" {s21.APP} {s21.SITE} ", burst)
+        # every file lives in the run's own directory
+        (d,) = hub.dirs
+        self.assertRegex(d, r"^/tmp/ab118-[0-9]{14}-[0-9a-f]{6}$")
+        self.assertTrue(all(f.startswith(d + "/") for f in hub.files))
+        self.assertEqual(json.loads(hub.files[d + "/roster.json"]), ["c1", "c2"])
+        self.assertEqual(hub.files[d + "/stress21.py"], s21.stress21_py())
+        self.assertIn(d, [e for e in hub.log if e[0] == "cleanup"][0][1])
+        (row,) = self.rows()
+        self.assertEqual((row["tool_commit"], row["version"], row["start"], row["verdict"], row["cleanup"]),
+                         ("f" * 40, "9.9.9b1", "cold", "pass", "ok"))
+        self.assertEqual(row["roster"], ["c1", "c2"])
 
-    def test_the_wrong_app_version_aborts_before_touching_anything(self):
+    def test_each_run_gets_its_own_directory_and_generator(self):
+        a, b = s21.Run(), s21.Run()
+        self.assertNotEqual(a.dir, b.dir)
+        self.assertNotEqual(a.gen, b.gen)
+        self.assertIn(f"docker rm -f {a.gen}", a.cleanup_cmd())
+        self.assertIn(f"rm -rf {a.dir}", a.cleanup_cmd())
+        self.assertIn(a.gen, a.gen_cmd("burst"))
+
+    def test_every_abort_writes_an_unclear_row_and_cleans_up(self):
+        for fail in ("discover", "restart", "snap", "burst"):
+            hub = FakeHub("9.9.9b1", fail=fail)
+            with self.assertRaises(s21.Abort, msg=fail):
+                self.go(hub)
+            self.assertEqual(hub.steps()[-1], "cleanup", fail)
+            (row,) = self.rows()
+            self.assertEqual(row["verdict"], "unclear", fail)
+            self.assertTrue(row["error"], fail)
+            self.assertEqual(row["cleanup"], "ok", fail)
+            if fail != "burst":
+                self.assertNotIn("burst", hub.steps(), fail)
+
+    def test_a_wrong_version_aborts_before_any_app_work(self):
         hub = FakeHub("2.8.0b20")
-        with self.assertRaisesRegex(s21.Abort, "not this checkout"):
+        with self.assertRaisesRegex(s21.Abort, "not 9.9.9b1"):
             self.go(hub)
-        self.assertEqual(hub.cmds, [])
+        self.assertEqual(hub.steps(), ["cleanup"])
+        self.assertEqual(self.rows()[0]["verdict"], "unclear")
+
+    def test_an_abort_before_the_hub_still_writes_a_row(self):
+        def bad():
+            raise s21.Abort("not pushed")
+        hub = FakeHub("9.9.9b1")
+        with self.assertRaises(s21.Abort):
+            self.go(hub, commit=bad)
+        self.assertEqual(hub.log, [])
+        (row,) = self.rows()
+        self.assertEqual((row["verdict"], row["tool_commit"]), ("unclear", None))
+        self.assertIn("not pushed", row["error"])
 
     def test_a_failed_restart_aborts(self):
         for reply in ("RESTART 302 ['Restart failed: boom']\n", "RESTART 403 []\n", "Traceback\n"):
             with self.assertRaises(s21.Abort):
                 s21.restart_app(FakeHub("x", restart=reply))
 
-    def test_repo_version_is_pyproject(self):
-        import tomllib
-        with open(os.path.join(s21.REPO, "pyproject.toml"), "rb") as f:
-            self.assertEqual(s21.repo_version(), tomllib.load(f)["project"]["version"])
+
+class GeneratorScript(unittest.TestCase):
+    """The script itself, run against a stub app: discover reads the page
+    once; burst reads the pinned list, waits on /_bdh/health and sends only
+    the planned requests, so its first app request is part of the burst."""
+
+    def setUp(self):
+        import http.server
+        import threading
+        self.d = tempfile.mkdtemp()
+        stub = os.path.join(self.d, "stub")
+        os.makedirs(os.path.join(stub, "bdh_sdk"))
+        os.makedirs(os.path.join(stub, "django"))
+        for path, text in (
+                ("bdh_sdk/__init__.py", ""),
+                ("bdh_sdk/runtime.py", "def setup():\n    pass\n"),
+                ("bdh_sdk/identity.py", "def signed_headers(*a, **k):\n    return {}\n"),
+                ("django/__init__.py", ""),
+                ("django/urls.py",
+                 "def reverse(name, args=()):\n"
+                 "    return {'cameras': '/cameras/', 'camera_popup': '/cameras/popup/%s/',\n"
+                 "            'camera_snapshot': '/cameras/snapshot/%s/'}[name] % tuple(args)\n")):
+            with open(os.path.join(stub, path), "w") as f:
+                f.write(text)
+        self.stub = stub
+        self.hits, lock = [], threading.Lock()
+        hits = self.hits
+        html = ('<div class="cam-card" data-camera-id="c2"></div>'
+                '<div class="cam-card live" data-camera-id="c1"></div>').encode()
+
+        class App(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def do_GET(self):
+                with lock:
+                    hits.append(self.path)
+                body = html if self.path.startswith("/cameras/?") else b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        class Srv(http.server.ThreadingHTTPServer):
+            request_queue_size = 256
+        self.srv = Srv(("127.0.0.1", 0), App)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.shutdown)
+        self.script = os.path.join(self.d, "stress21.py")
+        with open(self.script, "w") as f:
+            f.write(s21.stress21_py())
+
+    def run_script(self, mode, roster=None):
+        rpath = os.path.join(self.d, "roster.json")
+        with open(rpath, "w") as f:
+            json.dump(roster or [], f)
+        env = dict(os.environ, PYTHONPATH=self.stub, BDH_PORT=str(self.srv.server_port), BDH_APP_TOKEN="t")
+        r = subprocess.run([sys.executable, self.script, "mercer_island", mode, rpath],
+                           capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_discover_reads_the_page_once(self):
+        got = self.run_script("discover")
+        self.assertEqual(got, {"roster": ["c1", "c2"], "status": 200})
+        self.assertEqual(self.hits, ["/cameras/?site=mercer_island"])
+
+    def test_burst_sends_only_the_planned_requests(self):
+        got = self.run_script("burst", ["c1", "c2"])
+        self.assertEqual(got["roster"], ["c1", "c2"])
+        self.assertEqual(self.hits[0], "/_bdh/health")
+        app = [h for h in self.hits if h != "/_bdh/health"]
+        pages = [h for h in app if h.startswith("/cameras/?")]
+        self.assertEqual(len(pages), s21.STRESS21_PAGES)
+        want = s21.STRESS21_PAGES + 2 * s21.STRESS21_POPUPS_EACH + 2 * len(s21.STRESS21_WIDTHS) \
+            + s21.STRESS21_HISTORY
+        self.assertEqual(len(app), want)
+        self.assertEqual(s21.stress21_ok(GOOD, GOOD, got, ["c1", "c2"]), [])
+
+
+class Cli(unittest.TestCase):
+    """Arguments are checked strictly before anything touches the hub."""
+
+    def call(self, argv):
+        keep = s21.current_mix()
+        self.addCleanup(s21.set_mix, "%d,%d,%d,%s" % (keep["pages"], keep["popups_each"], keep["history"],
+                                                      "/".join(map(str, keep["widths"]))))
+        with mock.patch.object(s21, "Hub", side_effect=AssertionError("hub touched")), \
+                mock.patch.object(s21, "stress21", return_value={"verdict": "pass"}) as run, \
+                mock.patch("sys.stderr"):
+            rc = s21.main(argv)
+        return rc, run
+
+    def test_bad_arguments_exit_before_the_hub(self):
+        for argv in (["--bogus"], ["--mix"], ["extra"], ["--mi", "1,1,1,640"],
+                     ["--mix", "1,2"], ["--mix", "0,1,1,640"], ["--mix", "1,1,1,"], ["--mix", "1,1,1,abc"],
+                     ["--mix", "1,1,1,640/640"], ["--mix", "1,1,1,8"], ["--mix", "1,1,1,9000"],
+                     ["--mix", "65,1,1,640"], ["--mix", "1,9,1,640"], ["--mix", "1,1,129,640"],
+                     ["--mix", " 1,1,1,640"], ["--mix", "1,1,1,640/"], ["--mix", "1,-1,1,640"]):
+            with self.assertRaises(SystemExit, msg=argv) as cm:
+                self.call(argv)
+            self.assertEqual(cm.exception.code, 2, argv)
+
+    def test_a_good_mix_is_applied_then_the_run_starts(self):
+        rc, run = self.call(["--mix", "3,1,7,160/640"])
+        self.assertEqual(rc, 0)
+        run.assert_called_once_with()
+        self.assertEqual(s21.current_mix(), {"pages": 3, "popups_each": 1, "history": 7, "widths": [160, 640]})
+        rc, run = self.call([])
+        self.assertEqual(rc, 0)
 
 
 class ToolCommit(unittest.TestCase):
-    """A run is pinned to a clean commit pushed to origin."""
+    """A run is pinned to a clean commit reachable from origin as it is now,
+    and to the version in that commit's pyproject.toml."""
 
     def git(self, cwd, *args):
         subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True)
@@ -472,7 +678,8 @@ class ToolCommit(unittest.TestCase):
             self.git(self.work, "config", k, v)
         self.src = os.path.join(self.work, "tools", "ab118")
         os.makedirs(self.src)
-        open(os.path.join(self.src, "stress21.py"), "w").write("x = 1\n")
+        self.write("tools/ab118/stress21.py", "x = 1\n")
+        self.write("pyproject.toml", '[project]\nname = "x"\nversion = "1.0.0b1"\n')
         self.git(self.work, "add", "-A")
         self.git(self.work, "commit", "-q", "-m", "h")
         self.git(self.work, "checkout", "-q", "-b", "tool")
@@ -480,21 +687,55 @@ class ToolCommit(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def write(self, rel, text):
+        with open(os.path.join(self.work, rel), "w") as f:
+            f.write(text)
+
+    def head(self):
+        return subprocess.run(["git", "-C", self.work, "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+
     def test_local_only_commit_aborts(self):
-        with self.assertRaisesRegex(s21.Abort, "fetch|not pushed"):
+        with self.assertRaisesRegex(s21.Abort, "not reachable"):
             s21.tool_commit()
 
     def test_pushed_clean_commit_is_pinned_and_edits_abort(self):
         self.git(self.work, "push", "-q", "origin", "tool")
-        sha = subprocess.run(["git", "-C", self.work, "rev-parse", "HEAD"],
-                             capture_output=True, text=True).stdout.strip()
+        sha = self.head()
         self.assertEqual(s21.tool_commit(), sha)
-        open(os.path.join(self.src, "stress21.py"), "w").write("x = 2\n")
+        self.write("tools/ab118/stress21.py", "x = 2\n")
         with self.assertRaisesRegex(s21.Abort, "uncommitted"):
             s21.tool_commit()
         self.git(self.work, "commit", "-q", "-am", "local edit")
-        with self.assertRaisesRegex(s21.Abort, "not pushed"):
+        with self.assertRaisesRegex(s21.Abort, "not reachable"):
             s21.tool_commit()
+
+    def test_a_branch_deleted_on_origin_no_longer_counts(self):
+        """The local origin/tool tracking ref is stale once the branch is gone."""
+        self.git(self.work, "push", "-q", "origin", "tool")
+        sha = self.head()
+        self.git(self.work, "push", "-q", "origin", "--delete", "tool")
+        self.git(self.work, "update-ref", "refs/remotes/origin/tool", sha)  # stale tracking ref
+        with self.assertRaisesRegex(s21.Abort, "not reachable"):
+            s21.tool_commit()
+
+    def test_an_ancestor_of_a_current_branch_counts(self):
+        self.git(self.work, "push", "-q", "origin", "tool")
+        sha = self.head()
+        self.write("tools/ab118/other.txt", "y\n")
+        self.git(self.work, "add", "-A")
+        self.git(self.work, "commit", "-q", "-m", "later")
+        self.git(self.work, "push", "-q", "origin", "tool")
+        self.git(self.work, "checkout", "-q", sha)
+        self.git(self.work, "update-ref", "-d", "refs/remotes/origin/tool")
+        self.assertEqual(s21.tool_commit(), sha)
+
+    def test_the_version_comes_from_the_commit_not_the_working_tree(self):
+        sha = self.head()
+        self.write("pyproject.toml", '[project]\nname = "x"\nversion = "9.9.9"\n')
+        self.assertEqual(s21.commit_version(sha), "1.0.0b1")
+        with self.assertRaises(s21.Abort):
+            s21.commit_version("0" * 40)
 
 
 if __name__ == "__main__":

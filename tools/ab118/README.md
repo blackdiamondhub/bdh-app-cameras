@@ -4,14 +4,18 @@ A developer tool, not part of the app: it isn't packaged, linted or run by
 app CI, and changing it doesn't release anything.
 
 It fires the app's real request mix at once (page loads, pop-ups, live stills
-at several widths, history stills) at Cameras on the Mercer Island hub, and
-passes only if:
+at several widths, history stills) at a cold Cameras on the Mercer Island hub:
+it reads and pins the camera list from the page first, restarts Cameras
+through Settings -> Apps (the supervisor), waits on the unsigned
+`/_bdh/health` probe, and the burst is the first work the new process does.
+It passes only if:
 
 - every page and pop-up is 200, live stills 200/204/503 and history stills
   200/503 (some of each 200), with no 500 or transport error;
 - `memory.events` (max, high, oom, oom_kill) and `pids.events` max don't
   increase during the load;
 - the app is one running instance throughout (container id + `StartedAt`);
+- the burst ran on the pinned camera list;
 - the memory peak is under the fixed 192 MiB ceiling. Kernel 5.15 has no
   `memory.peak`, so a sampler reads `memory.current` every 40 ms from before
   the load starts; any failed read, sparse sampling or missing counter makes
@@ -22,8 +26,9 @@ its threads don't count against the app's 128-pid limit.
 
 ## Run
 
-From a clean checkout of a pushed commit whose `pyproject.toml` version is
-the one installed on the hub:
+From a clean checkout of a commit reachable from a branch on origin (checked
+with `git ls-remote`, not tracking refs). The installed app version must be
+the `pyproject.toml` version at that commit:
 
 ```powershell
 $env:PW = & $HOME\.copilot\skills\secrets\sec.ps1 get homehub_sudo
@@ -31,11 +36,17 @@ python tools/ab118/stress21.py                      # default mix: 8 pages, 2 po
 python tools/ab118/stress21.py --mix 4,1,10,320/640 # pages,popups_each,history,widths
 ```
 
-It needs `paramiko` and ssh key access to `homehub.mi`. It restarts Cameras
-through Settings -> Apps first (the supervisor), so the peak covers only this
-load. Each run appends one JSON line (commit, version, mix, counters, results,
-verdict) to `tools/ab118/stress21.jsonl`, which is git-ignored. Exit code 0
-means pass.
+`--mix` is checked before anything touches the hub: pages 1-64, pop-ups per
+camera 1-8, history 1-128, 1-8 distinct widths in 16-4096. Unknown flags are
+an error.
+
+It needs `paramiko` and ssh key access to `homehub.mi`. Each run stages its
+files in its own `/tmp/ab118-<run id>/` on the hub and names its generator
+container `ab118-gen-<run id>`; both are removed when the run ends, however it
+ends. Every run appends one JSON line (run id, commit, version, mix, camera
+list, counters, results, verdict `pass`/`fail`/`unclear`, error, cleanup) to
+`tools/ab118/stress21.jsonl`, which is git-ignored. Exit code 0 is pass, 1
+fail, 2 unclear or a bad argument.
 
 ## Tests
 
