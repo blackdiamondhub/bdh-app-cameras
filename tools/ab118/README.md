@@ -44,9 +44,16 @@ endpoint clamps anything else). Unknown flags are an error.
 
 It needs `paramiko` and ssh key access to `homehub.mi`. Each run stages its
 files in its own `/tmp/ab118-<run id>/` on the hub and names its generator
-container `ab118-gen-<run id>`. When the run ends, however it ends, it stops
-the generator, then the load's samplers and workload, then removes the
-directory; if that can't be confirmed the verdict is `unclear`. Every run
+container `ab118-gen-<run id>`. When the run ends, however it ends, it:
+
+1. stops the launcher, the load's samplers and the workload, each recorded as
+   pid plus start time, killing only a process whose start time still matches;
+2. then removes the generator container and checks `docker ps` no longer
+   lists it;
+3. deletes the run directory only if every check passed.
+
+If any check fails, the directory is kept for inspection and the verdict is
+`unclear`. Every run
 appends one JSON line (run id, commit, version, mix, camera list, counters,
 results, verdict `pass`/`fail`/`unclear`, error, cleanup) to
 `tools/ab118/stress21.jsonl`, which is git-ignored. Exit code 0 is pass, 1

@@ -170,11 +170,15 @@ id=$(docker inspect -f '{{.Id}}' "$c") || exit 1
 d="$root/docker-$id.scope"
 s=${CG118_SAMPLES:-/tmp/cg118.samples}
 # One running instance: a restart keeps the id but not StartedAt.
+# A process's start time (/proc/<pid>/stat field 22, read after the comm
+# field): with the pid, its identity, so cleanup never kills a reused pid.
+st() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
 inst() { docker inspect -f '{{.Id}}@{{.State.StartedAt}}@{{.State.Running}}' "$c" 2>/dev/null; }
 if [ "$mode" = load ]; then
   shift 3
   rm -f "$s" "$s.stop" "$s.ms" "$s.fail" "$s.inst" "$s.ifail" "$s.ready" "$s.pids"
   : > "$s"; : > "$s.fail"; : > "$s.inst"; : > "$s.ifail"
+  echo "$$ $(st $$)" >> "$s.pids"
   (
     rd() {
       v=
@@ -198,7 +202,7 @@ if [ "$mode" = load ]; then
     echo $(( ($(date +%s%N) - t0) / 1000000 )) > "$s.ms"
   ) &
   pid=$!
-  echo $pid >> "$s.pids"
+  echo "$pid $(st $pid)" >> "$s.pids"
   (
     ck() {
       v=$(inst)
@@ -211,7 +215,7 @@ if [ "$mode" = load ]; then
     ck
   ) &
   ipid=$!
-  echo $ipid >> "$s.pids"
+  echo "$ipid $(st $ipid)" >> "$s.pids"
   # The load starts only once memory.current has been read: a sampler that
   # starts late would miss the load's first spike.
   n=0
@@ -225,7 +229,7 @@ if [ "$mode" = load ]; then
   fi
   "$@" &
   wpid=$!
-  echo $wpid >> "$s.pids"
+  echo "$wpid $(st $wpid)" >> "$s.pids"
   wait $wpid; rc=$?
   : > "$s.stop"; wait $pid; wait $ipid; rm -f "$s.stop"
   exit $rc
@@ -541,31 +545,45 @@ def stress21_ok(before, after, res, pinned):
 # app's 128-pid cgroup and starve the app it is measuring (an in-app
 # generator once filled pids 128/128 by itself).
 CLEANUP_SH = r'''
+# 1. Stop the launcher and workers (recorded as "pid starttime" in
+#    samples.pids), killing only processes whose start time still matches.
+# 2. Then remove the generator container and confirm with docker ps.
+# 3. Delete the run directory only if every check passed; otherwise keep it.
 d=@DIR@; g=@GEN@; bad=
+st() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+ours() { [ -n "$2" ] && [ "$(st "$1")" = "$2" ]; }
+signal() {
+  [ -s "$d/samples.pids" ] || return 0
+  while read p t; do ours "$p" "$t" && kill "$1" "$p" 2>/dev/null; done < "$d/samples.pids"
+  return 0
+}
+live() {
+  [ -s "$d/samples.pids" ] || return 0
+  while read p t; do ours "$p" "$t" && printf ' %s' "$p"; done < "$d/samples.pids"
+  return 0
+}
+if [ -d "$d" ]; then
+  : > "$d/samples.stop"
+  signal -TERM
+  n=0
+  while a=$(live); [ -n "$a" ]; do
+    n=$((n+1))
+    [ $n -eq 30 ] && signal -KILL
+    if [ $n -ge 50 ]; then bad="$bad pids:$a"; break; fi
+    sleep 0.1
+  done
+fi
 docker rm -f "$g" >/dev/null 2>&1
 if left=$(docker ps -aq --filter "name=^$g\$"); then
   [ -n "$left" ] && bad="$bad container"
 else
   bad="$bad docker-ps-failed"
 fi
-if [ -s "$d/samples.pids" ]; then
-  : > "$d/samples.stop"
-  pids=$(cat "$d/samples.pids")
-  kill $pids 2>/dev/null
-  n=0
-  while :; do
-    alive=
-    for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
-    [ -z "$alive" ] && break
-    n=$((n+1))
-    if [ $n -eq 30 ]; then kill -9 $alive 2>/dev/null; fi
-    if [ $n -ge 50 ]; then bad="$bad pids:$alive"; break; fi
-    sleep 0.1
-  done
+if [ -z "$bad" ]; then
+  rm -rf "$d"
+  [ -e "$d" ] && bad="$bad dir"
 fi
-rm -rf "$d"
-[ -e "$d" ] && bad="$bad dir"
-if [ -z "$bad" ]; then echo CLEANUP OK; else echo "CLEANUP LEFT$bad"; fi
+if [ -z "$bad" ]; then echo CLEANUP OK; else echo "CLEANUP LEFT$bad (kept $d)"; fi
 '''
 
 
@@ -577,8 +595,11 @@ env="$dir/gen.env"; : > "$env"; chmod 600 "$env"
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$app" | grep -E '^BDH_[A-Z_]*=' > "$env"
 docker run --rm --name "$name" --network "container:$app" --env-file "$env" --tmpfs /tmp --tmpfs /data \
   -v "$dir/stress21.py:/opt/stress21.py:ro" -v "$dir/roster.json:/opt/roster.json:ro" -w /tmp \
-  --entrypoint python "$img" /opt/stress21.py "$site" "$mode" /opt/roster.json
-rc=$?; rm -f "$env"; exit $rc
+  --entrypoint python "$img" /opt/stress21.py "$site" "$mode" /opt/roster.json &
+lpid=$!
+# The launcher, so cleanup can stop it before checking for the container.
+echo "$lpid $(sed 's/.*) //' "/proc/$lpid/stat" 2>/dev/null | cut -d' ' -f20)" >> "$dir/samples.pids"
+wait $lpid; rc=$?; rm -f "$env"; exit $rc
 '''
 
 
