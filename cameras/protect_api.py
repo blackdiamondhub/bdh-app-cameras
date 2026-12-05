@@ -242,7 +242,8 @@ def _refresh(flight, sites):
             except Exception:
                 logger.exception("Fetching cameras from %s failed", host)
                 cameras, complete = None, False
-            if cameras is not None:
+            # Not if clear_cache() detached this refresh (the NVRs changed).
+            if cameras is not None and _flight is flight:
                 ttl = CACHE_TTL if complete else INCOMPLETE_CACHE_TTL
                 django_cache.set(f'{CACHE_KEY_PREFIX}{host}', cameras, ttl)
             fetched[host] = (cameras, complete)
@@ -255,7 +256,14 @@ def _refresh(flight, sites):
 
 
 def clear_cache():
-    """Clear the camera cache for all sites."""
+    """Clear the camera cache for all sites.
+
+    A refresh in progress is detached: it started from the old NVR list, so
+    it neither caches nor answers callers that arrive after this.
+    """
+    global _flight
+    with _flight_lock:
+        _flight = None
     sites = config.protect_sites()
     for site in sites:
         django_cache.delete(f'{CACHE_KEY_PREFIX}{site["host"]}')

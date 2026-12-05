@@ -48,14 +48,43 @@ _real_protect_sites = _config_mod.protect_sites
 _sites_patch = patch.object(_config_mod, "protect_sites", _sites_from_test_settings)
 
 
+def _no_real_nvr(real):
+    """``requests.<method>`` that refuses any host but this machine.
+
+    A test that forgets to mock Protect used to reach for a real address
+    (10.0.0.5) and wait out a 15 s connect timeout in a background refresh,
+    holding the shared refresh for the tests after it (#118 review of
+    c50d394). Tests patch requests.get/post themselves; this is what's
+    underneath when they don't.
+    """
+    import urllib.parse
+    import requests
+
+    def call(url, *args, **kwargs):
+        if urllib.parse.urlsplit(str(url)).hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise requests.ConnectionError(f"tests don't reach a real host: {url}")
+        return real(url, *args, **kwargs)
+    return call
+
+
+import requests as _requests  # noqa: E402
+
+_network_patches = [patch.object(_requests, name, _no_real_nvr(getattr(_requests, name)))
+                    for name in ("get", "post", "put", "patch", "delete")]
+
+
 def setUpModule():
     # The real sites come from app state and the vault (see NvrSettingsTests);
     # the rest of this file configures sites with ``protect_settings``.
     _sites_patch.start()
+    for p in _network_patches:
+        p.start()
 
 
 def tearDownModule():
     _sites_patch.stop()
+    for p in _network_patches:
+        p.stop()
 
 
 # --- Protect API helper tests ---
@@ -7176,3 +7205,47 @@ class ProtectFlightBindingTests(SimpleTestCase):
         self.assertEqual(calls, ["10.9.0.1", "10.9.0.2"])
         self.assertEqual([s["ok"] for s in out["b"]], [True, True])
         self.assertEqual([s["cameras"] for s in out["b"]], [north, south])
+
+    def test_clear_cache_detaches_the_refresh_in_progress(self):
+        # The NVRs changed mid-refresh: later callers start their own, and
+        # the old refresh's answer isn't cached.
+        import threading
+        from django.core.cache import cache
+        from cameras.protect_api import CACHE_KEY_PREFIX, clear_cache as protect_clear
+        old = [{"name": "Old", "stream_name": "old", "camera_id": "old"}]
+        new = [{"name": "New", "stream_name": "new", "camera_id": "new"}]
+        entered, release = threading.Event(), threading.Event()
+        calls, out = [], {}
+
+        def fetch(host, api_key, name):
+            calls.append(host)
+            if len(calls) <= 2:
+                entered.set()
+                release.wait(5)
+                return old, True
+            return new, True
+
+        with patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch):
+            a = threading.Thread(target=lambda: out.setdefault("a", get_protect_cameras()))
+            a.start()
+            self.assertTrue(entered.wait(5))
+            protect_clear()
+            b = threading.Thread(target=lambda: out.setdefault("b", get_protect_cameras()))
+            b.start()
+            time.sleep(0.2)
+            release.set()
+            a.join(10)
+            b.join(10)
+        self.assertEqual([s["cameras"] for s in out["b"]], [new, new])
+        self.assertEqual(cache.get(f"{CACHE_KEY_PREFIX}10.9.0.1"), new)
+
+
+class NoRealNetworkTests(SimpleTestCase):
+    """Nothing in this file reaches a real host unless a test mocks it (see _no_real_nvr)."""
+
+    def test_protect_requests_fail_fast(self):
+        import requests
+        t0 = time.monotonic()
+        with self.assertRaises(requests.ConnectionError):
+            requests.get("https://10.0.0.5/proxy/protect/integration/v1/cameras", timeout=15)
+        self.assertLess(time.monotonic() - t0, 1)
