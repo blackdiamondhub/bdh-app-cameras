@@ -2398,7 +2398,34 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
 
     def setUp(self):
         self.driver.get('about:blank')
-        self.driver.delete_all_cookies()
+        self._reset_browser()
+
+    def _reset_browser(self):
+        """Forget every cookie and the live server's storage.
+
+        Not ``delete_all_cookies()``: WebDriver scopes it to the current
+        page's domain, and on about:blank (where setUp, tearDown and every
+        cleanup are) it deletes nothing. The Cameras page's site tab cookie
+        then reopened the next test on another tab (the tab-return flake).
+        """
+        self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
+        self.driver.execute_cdp_cmd('Storage.clearDataForOrigin', {
+            'origin': self.live_server_url, 'storageTypes': 'local_storage,session_storage'})
+
+    def test_each_test_starts_with_a_clean_browser(self):
+        """The class of the tab-return flake: state a page stores (the site
+        tab cookie, stream filters in localStorage) must not reach the next
+        test, though setUp runs on about:blank."""
+        self.driver.get(f'{self.live_server_url}/no-such-page/')  # any page on the origin
+        self.driver.execute_script(
+            "document.cookie = 'cameras_site=second_site; path=/; max-age=3600';"
+            "localStorage.setItem('cameras.onlyStreams', 'x');")
+        self.driver.get('about:blank')
+        self.setUp()
+        self.assertEqual(self.driver.execute_cdp_cmd('Network.getAllCookies', {})['cookies'], [])
+        self.driver.get(f'{self.live_server_url}/no-such-page/')  # any page on the origin
+        self.assertEqual(self.driver.execute_script("return localStorage.length"), 0)
+        self.driver.get('about:blank')
 
     def tearDown(self):
         # Leave the camera page before Django flushes the DB: its timers keep
@@ -3315,8 +3342,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             self._page_script = None
 
     def _quiesce(self):
-        self.driver.delete_all_cookies()  # the site tab cookie
         self.driver.get('about:blank')
+        self._reset_browser()  # the site tab cookie (setUp does it too)
         time.sleep(0.5)
 
     def _tile_events(self, *kinds):
@@ -3463,8 +3490,13 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             "document.querySelector('.site-tab[data-site=\"0\"]').click();\n" + state)
         self.assertEqual(back, ['connecting', 'rgb(138, 151, 168)', False, 32])
         self._until(self.FRAMES + " >= 2", 20)
-        # The badge follows 'playing'/'timeupdate', which can land just after the frame callback.
-        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 5)
+        # The badge follows 'playing'/'timeupdate', which can land just after
+        # the frame callback. Check that it WENT live after the return, not
+        # that it still is: a transport stall right after the first frame
+        # ('waiting', seen with builder.mi's WebRTC) rightly says CONNECTING again.
+        self._until("const ev = __tile.events;"
+                    "const i = ev.map(e => e[0]).lastIndexOf('src:capture');"
+                    "return i >= 0 && ev.slice(i).some(e => e[0] === 'state:live');", 5)
         self.assertTrue(self.driver.execute_script(state)[2])
         self.assertEqual(cams, 2)
 
@@ -5730,13 +5762,23 @@ class PopupStoredConfigTests(TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def _drain(self):
+        """Wait for every handler (and its worker-thread push). A timeout says
+        what was blocking, rather than surfacing as a missing pop-up."""
+        if not self.events.flush(5):
+            import sys
+            import traceback
+            stacks = "\n".join(f"--- {t.name}\n" + "".join(traceback.format_stack(sys._current_frames()[t.ident]))
+                               for t in threading.enumerate() if t.ident in sys._current_frames())
+            self.fail(f"events didn't drain in 5 s; pushed={self.pushed}\n{stacks}")
+
     def test_doorbells_ring_until_saved(self):
         self.assertEqual(popups_mod.camera_kinds("cam1"), ["doorbell"])
         self.assertEqual(popups_mod.current(), {"enabled": True, "cameras": {"cam1": {
             "kinds": ["doorbell"], "triggers": []}}})
         popups_mod.start()
         self.events.publish("ha/state/binary_sensor.front_door", {"old": "off", "new": "on"})
-        self.events.flush(5)
+        self._drain()
         self.assertEqual(self.pushed, [])
 
     def test_saved_triggers_pop_up_their_camera(self):
@@ -5753,7 +5795,7 @@ class PopupStoredConfigTests(TestCase):
         self.events.publish("ha/state/lock.gate", {"entity_id": "lock.gate", "old": "unlocked", "new": "locked"})
         self.events.publish("ha/state/lock.shed", {"entity_id": "lock.shed", "old": "locked", "new": "unlocked",
                                                    "attributes": {"friendly_name": "Shed"}})
-        self.events.flush(5)
+        self._drain()
         self.assertEqual([(a.as_dict()["key"], a.as_dict()["title"], a.as_dict()["sound"]) for a in self.pushed],
                          [("doorbell:cam2", "Gate unlocked", "knock-knock"),
                           ("doorbell:cam2", "Shed unlocked", "none")])
@@ -5765,7 +5807,7 @@ class PopupStoredConfigTests(TestCase):
         self.events.publish("ha/state/lock.gate", {"entity_id": "lock.gate", "old": "locked", "new": "unlocked"})
         self.events.publish("cabin/state/lock.gate", {"entity_id": "lock.gate", "old": "locked",
                                                       "new": "unlocked", "attributes": {"friendly_name": "Gate"}})
-        self.events.flush(5)
+        self._drain()
         self.assertEqual([a.as_dict()["title"] for a in self.pushed], ["Gate unlocked"])
 
     def test_master_switch_off(self):
@@ -5774,7 +5816,7 @@ class PopupStoredConfigTests(TestCase):
             "cam2": {"kinds": ["vehicle"], "triggers": [{"entity_id": "lock.gate"}]}}})
         self.assertEqual(popups_mod.camera_kinds("cam2"), [])
         self.events.publish("ha/state/lock.gate", {"old": "locked", "new": "unlocked"})
-        self.events.flush(5)
+        self._drain()
         self.assertEqual(self.pushed, [])
 
 
