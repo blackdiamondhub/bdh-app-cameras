@@ -181,11 +181,18 @@ class CgroupProbe(unittest.TestCase):
             f'if [ -e "{self.hold}" ]; then s=$CG118_SAMPLES; n=0; '
             'while [ ! -e "$s.ms" ] && [ $n -lt 100 ]; do [ -e "$s.stop" ] && n=$((n+1)); sleep 0.01; done; fi; '
             f'cat "{self.inst}" ;; *) echo abc123 ;; esac; '
-            f'elif [ "$1" = ps ]; then [ -e "{self.top}/psfail" ] && exit 1; cat "{self.top}/psout" 2>/dev/null; '
+            # "created": a container the (fake) daemon made, which rm removes;
+            # "psout": one rm can't remove
+            f'elif [ "$1" = ps ]; then [ -e "{self.top}/psfail" ] && exit 1; '
+            f'cat "{self.top}/psout" "{self.top}/created" 2>/dev/null; '
             # a launcher still running can still create the container
             f'[ -s "{self.top}/launcher" ] && kill -s 0 -- -$(cat "{self.top}/launcher") 2>/dev/null && echo 0123abcd; exit 0; '
-            f'elif [ "$1" = rm ]; then : > "{self.top}/rm_called"; exit 0; '
-            f'elif [ "$1" = run ]; then : > "{self.top}/run_called"; exit 0; '
+            f'elif [ "$1" = rm ]; then : > "{self.top}/rm_called"; rm -f "{self.top}/created"; exit 0; '
+            # run: the daemon accepts the create and finishes it 0.5 s later on
+            # its own, whatever happens to the CLI, which waits for the container
+            f'elif [ "$1" = run ]; then : > "{self.top}/run_called"; '
+            f'[ -e "{self.top}/latecreate" ] && setsid -f sh -c \'sleep 0.5; echo cafe > "{self.top}/created"\'; '
+            'exec sleep 30; '
             'else shift; "$@"; fi\n')
         os.chmod(docker, 0o755)
         self.scope = os.path.join(d, "cg", "docker-abc123.scope")
@@ -201,7 +208,7 @@ class CgroupProbe(unittest.TestCase):
         open(os.path.join(d, "gen21.sh"), "w").write(s21.GEN21_SH)
         self.run = s21.Run()
         self.run.dir = d
-        self.env = dict(os.environ, CG118_SAMPLES=os.path.join(d, "samples"),
+        self.env = dict(os.environ, CG118_SAMPLES=os.path.join(d, "samples"), AB118_SETTLE="3",
                         PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"])
 
     def set_instance(self, text):
@@ -490,6 +497,39 @@ class CgroupProbe(unittest.TestCase):
         self.assertEqual(r.returncode, 98)
         self.assertFalse(os.path.exists(ran))
 
+    def test_a_create_the_daemon_finishes_after_the_kill_is_removed(self):
+        open(os.path.join(self.top, "latecreate"), "w").close()
+        self.start(self.run.gen_cmd("burst"))
+        self.wait_for(lambda: os.path.exists(os.path.join(self.top, "run_called")), "docker run never started")
+        out = subprocess.run([shutil.which("sh"), "-s"], input=self.run.cleanup_script(), capture_output=True,
+                             text=True, env=dict(self.env, AB118_SETTLE="20"), timeout=30).stdout
+        time.sleep(0.7)  # past the daemon's create
+        created = os.path.exists(os.path.join(self.top, "created"))
+        # never OK with a container left
+        self.assertFalse(created and "CLEANUP OK" in out, out)
+        self.assertIn("CLEANUP OK", out)
+        self.assertFalse(created)
+
+    def sweep(self):
+        return subprocess.run([shutil.which("sh"), "-s"], input=s21.SWEEP_SH, capture_output=True, text=True,
+                              env=self.env, timeout=30).stdout.strip()
+
+    def test_a_run_first_sweeps_earlier_generators(self):
+        with open(os.path.join(self.top, "created"), "w") as f:
+            f.write("old1\n")
+        self.assertEqual(self.sweep(), "SWEPT 1")
+        self.assertFalse(os.path.exists(os.path.join(self.top, "created")))
+        self.assertEqual(self.sweep(), "SWEPT 0")
+        self.assertIn("--label ab118=gen", s21.GEN21_SH)
+
+    def test_a_sweep_that_cant_confirm_fails(self):
+        with open(os.path.join(self.top, "psout"), "w") as f:
+            f.write("stuck\n")
+        self.assertTrue(self.sweep().startswith("SWEEP FAILED"))
+        os.remove(os.path.join(self.top, "psout"))
+        open(os.path.join(self.top, "psfail"), "w").close()
+        self.assertEqual(self.sweep(), "SWEEP FAILED")
+
     def test_cleanup_is_not_ok_when_docker_cant_confirm_and_keeps_the_run(self):
         open(os.path.join(self.top, "psfail"), "w").close()
         self.assertEqual(self.cleanup(), f"CLEANUP LEFT docker-ps-failed (kept {self.d})")
@@ -587,6 +627,8 @@ class FakeHub:
             return "restart"
         if cmd == "sh -s" and "CLEANUP OK" in stdin:
             return "cleanup"
+        if cmd == "sh -s" and "# ab118 sweep" in stdin:
+            return "sweep"
         if "cg118.sh load" in cmd:
             return "burst"
         if "cg118.sh snap" in cmd:
@@ -604,6 +646,8 @@ class FakeHub:
             return self.restart, ""
         if step == "snap":
             return SNAP, ""
+        if step == "sweep":
+            return "SWEPT 2\n", ""
         if step == "cleanup":
             if isinstance(self.cleanup_reply, Exception):
                 raise self.cleanup_reply
@@ -648,6 +692,8 @@ class RunFlow(unittest.TestCase):
         steps = hub.steps()
         # discover, then restart, then the burst; nothing between the
         # restart and the burst touches the app's code.
+        self.assertEqual(steps[0], "sweep")  # before anything of this run exists
+        self.assertEqual(data["swept"], 2)
         self.assertLess(steps.index("discover"), steps.index("restart"))
         self.assertLess(steps.index("restart"), steps.index("burst"))
         between = steps[steps.index("restart") + 1:steps.index("burst")]
@@ -682,7 +728,7 @@ class RunFlow(unittest.TestCase):
         self.assertIn(a.gen, a.gen_cmd("burst"))
 
     def test_every_abort_writes_an_unclear_row_and_cleans_up(self):
-        for fail in ("discover", "restart", "snap", "burst"):
+        for fail in ("sweep", "discover", "restart", "snap", "burst"):
             hub = FakeHub("9.9.9b1", fail=fail)
             with self.assertRaises(s21.Abort, msg=fail):
                 self.go(hub)

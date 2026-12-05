@@ -568,7 +568,8 @@ exec "$@"
 CLEANUP_SH = r'''
 # 1. Mark the run aborted, then stop every process group it owns (killing a
 #    group only if its leader is gone or is still the recorded process).
-# 2. Then remove the generator container and confirm with docker ps.
+# 2. Then remove the generator container and confirm with docker ps, again
+#    and again over a settle window.
 # 3. Delete the run directory only if every check passed; otherwise keep it.
 d=@DIR@; g=@GEN@; bad=
 st() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
@@ -593,17 +594,42 @@ if [ -d "$d" ]; then
     sleep 0.1
   done
 fi
-docker rm -f "$g" >/dev/null 2>&1
-if left=$(docker ps -aq --filter "name=^$g\$"); then
-  [ -n "$left" ] && bad="$bad container"
-else
-  bad="$bad docker-ps-failed"
-fi
+# Killing the docker CLI doesn't cancel a create the daemon already took,
+# so keep removing and re-checking the fixed name for a settle window
+# (AB118_SETTLE tenths of a second); only the last check counts, and one
+# that still lists or can't list the container makes the run unclear.
+n=0; settle=${AB118_SETTLE:-50}
+while :; do
+  docker rm -f "$g" >/dev/null 2>&1
+  if left=$(docker ps -aq --filter "name=^$g\$"); then ps=ok; else ps=failed; fi
+  n=$((n+1)); [ $n -ge "$settle" ] && break
+  sleep 0.1
+done
+if [ "$ps" = failed ]; then bad="$bad docker-ps-failed"; elif [ -n "$left" ]; then bad="$bad container"; fi
 if [ -z "$bad" ]; then
   rm -rf "$d"
   [ -e "$d" ] && bad="$bad dir"
 fi
 if [ -z "$bad" ]; then echo CLEANUP OK; else echo "CLEANUP LEFT$bad (kept $d)"; fi
+'''
+
+
+# Before a run: remove generator containers left by earlier runs (by name
+# prefix and by label), so a straggler a cleanup missed can't outlive the
+# next run. Prints SWEPT <n> only once a re-check finds none.
+SWEEP_SH = r'''
+# ab118 sweep
+# (no pipe: a failed docker ps must fail the list, not sort's status)
+list() {
+  a=$(docker ps -aq --filter "name=^ab118-gen-") || return 1
+  b=$(docker ps -aq --filter "label=ab118") || return 1
+  printf '%s\n%s\n' "$a" "$b" | sort -u | grep . || :
+}
+ids=$(list) || { echo SWEEP FAILED; exit 1; }
+if [ -n "$ids" ]; then docker rm -f $ids >/dev/null 2>&1; fi
+again=$(list) || { echo SWEEP FAILED; exit 1; }
+[ -z "$again" ] || { echo "SWEEP FAILED left $again"; exit 1; }
+echo "SWEPT $(echo $ids | wc -w)"
 '''
 
 
@@ -616,7 +642,7 @@ img=$(docker inspect -f '{{.Config.Image}}' "$app") || exit 1
 [ -e "$dir/abort" ] && { echo "AB118 ABORTED"; exit 98; }
 env="$dir/gen.env"; : > "$env"; chmod 600 "$env"
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$app" | grep -E '^BDH_[A-Z_]*=' > "$env"
-docker run --rm --name "$name" --network "container:$app" --env-file "$env" --tmpfs /tmp --tmpfs /data \
+docker run --rm --name "$name" --label ab118=gen --network "container:$app" --env-file "$env" --tmpfs /tmp --tmpfs /data \
   -v "$dir/stress21.py:/opt/stress21.py:ro" -v "$dir/roster.json:/opt/roster.json:ro" -w /tmp \
   --entrypoint python "$img" /opt/stress21.py "$site" "$mode" /opt/roster.json
 rc=$?; rm -f "$env"; exit $rc
@@ -652,6 +678,11 @@ def stress21():
         got = hub.version()
         if got != want:
             raise Abort(f"cameras is {got!r} on the hub, not {want} (pyproject at {commit[:12]})")
+        out, _ = hub.sudo("sh -s", stdin=SWEEP_SH, timeout=60)
+        swept = re.search(r"^SWEPT ([0-9]+)$", out, re.M)
+        if not swept:
+            raise Abort(f"could not sweep earlier generator containers: {out[-200:]!r}")
+        data["swept"] = int(swept.group(1))
         hub.mkdir(run.dir)
         hub.put_host(run.path("cg118.sh"), CG_SH)
         hub.put_host(run.path("gen21.sh"), GEN21_SH)

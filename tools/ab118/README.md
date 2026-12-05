@@ -44,15 +44,17 @@ endpoint clamps anything else). Unknown flags are an error.
 
 It needs `paramiko` and ssh key access to `homehub.mi`. Each run stages its
 files in its own `/tmp/ab118-<run id>/` on the hub and names its generator
-container `ab118-gen-<run id>`. When the run ends, however it ends, it:
+container `ab118-gen-<run id>` (label `ab118`). Before it starts, it removes any
+generator containers left by earlier runs. When the run ends, however it ends, it:
 
 1. marks the run aborted, then kills each process group the run owns. Every
    hub command that starts processes runs under `setsid -w` through `own.sh`,
    which records its group (leader pid plus start time) before anything starts
    and starts nothing once the run is marked aborted, so a launcher cleanup
    races either gets killed or never starts;
-2. then removes the generator container and checks `docker ps` no longer
-   lists it;
+2. then removes the generator container and keeps removing and re-checking
+   it with `docker ps` for a 5 s settle window, since killing the docker CLI
+   doesn't cancel a create the daemon already accepted;
 3. deletes the run directory only if every check passed.
 
 If any check fails, the directory is kept for inspection and the verdict is
