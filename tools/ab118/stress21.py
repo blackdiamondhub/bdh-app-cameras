@@ -12,10 +12,11 @@ sampler reads the app's memory.current every <=50 ms. Pass only if:
     $env:PW = <homehub_sudo>
     python tools/ab118/stress21.py [--mix PAGES,POPUPS_EACH,HISTORY,W1/W2/...]
 
-Runs against Mercer Island (homehub.mi). The burst hits a cold app: the
-camera list is read and pinned first, then Cameras is restarted through
-Settings -> Apps, and the burst's first request to the app is the burst
-itself (after an unsigned /_bdh/health readiness poll). The tool must be a
+Runs against Mercer Island (homehub.mi). The camera list is read and pinned
+first, then Cameras is restarted through Settings -> Apps, and the burst is
+the harness's first traffic to the new process (after an unsigned
+/_bdh/health readiness poll). That says nothing about what the app warms on
+its own at start-up. The tool must be a
 clean commit reachable from origin now, and the installed version must be
 that commit's pyproject version, so every result names the code it measured.
 Every run, aborted or not, appends one row to stress21.jsonl here (verdict
@@ -147,10 +148,12 @@ class Run:
     def gen_cmd(self, mode):
         return f"sh {self.dir}/gen21.sh {APP} {SITE} {self.dir} {self.gen} {mode}"
 
-    def cleanup_cmd(self):
-        return (f"docker rm -f {self.gen} >/dev/null 2>&1; rm -rf {self.dir}; "
-                f"if docker ps -aq --filter name=^{self.gen}$ | grep -q . || [ -e {self.dir} ]; "
-                f"then echo CLEANUP LEFT; else echo CLEANUP OK; fi")
+    def cleanup_script(self):
+        """Run with `sh -s` (stdin), so nothing is expanded by the outer
+        shell. Stops the generator (the workload), then the load's own
+        processes (samplers, monitor, workload shell), then removes the run
+        directory. Prints CLEANUP OK only if every check succeeded."""
+        return CLEANUP_SH.replace("@DIR@", self.dir).replace("@GEN@", self.gen)
 
 
 # Kernels before 5.19 (homehub.mi runs 5.15) have no memory.peak, so the
@@ -170,7 +173,7 @@ s=${CG118_SAMPLES:-/tmp/cg118.samples}
 inst() { docker inspect -f '{{.Id}}@{{.State.StartedAt}}@{{.State.Running}}' "$c" 2>/dev/null; }
 if [ "$mode" = load ]; then
   shift 3
-  rm -f "$s" "$s.stop" "$s.ms" "$s.fail" "$s.inst" "$s.ifail" "$s.ready"
+  rm -f "$s" "$s.stop" "$s.ms" "$s.fail" "$s.inst" "$s.ifail" "$s.ready" "$s.pids"
   : > "$s"; : > "$s.fail"; : > "$s.inst"; : > "$s.ifail"
   (
     rd() {
@@ -195,6 +198,7 @@ if [ "$mode" = load ]; then
     echo $(( ($(date +%s%N) - t0) / 1000000 )) > "$s.ms"
   ) &
   pid=$!
+  echo $pid >> "$s.pids"
   (
     ck() {
       v=$(inst)
@@ -207,6 +211,7 @@ if [ "$mode" = load ]; then
     ck
   ) &
   ipid=$!
+  echo $ipid >> "$s.pids"
   # The load starts only once memory.current has been read: a sampler that
   # starts late would miss the load's first spike.
   n=0
@@ -218,7 +223,10 @@ if [ "$mode" = load ]; then
     echo "CG118 SAMPLER NOT READY"
     exit 97
   fi
-  "$@"; rc=$?
+  "$@" &
+  wpid=$!
+  echo $wpid >> "$s.pids"
+  wait $wpid; rc=$?
   : > "$s.stop"; wait $pid; wait $ipid; rm -f "$s.stop"
   exit $rc
 fi
@@ -378,13 +386,15 @@ STRESS21_WIDTHS = (160, 320, 640, 1280)
 
 
 MIX_RE = re.compile(r"([1-9][0-9]{0,2}),([1-9][0-9]{0,2}),([1-9][0-9]{0,2}),([1-9][0-9]{1,3}(?:/[1-9][0-9]{1,3})*)")
+WIDTH_MIN, WIDTH_MAX = 160, 1920  # cameras/views.py snapshot() clamps w to this
 MIX_MAX = {"pages": 64, "popups_each": 8, "history": 128}
 
 
 def parse_mix(spec):
     """"pages,popups_each,history,w1/w2/..." -> a mix dict, or ValueError.
     Every count is at least 1 (the gate needs some 200 of each kind) and
-    capped; widths are 16-4096, distinct."""
+    capped; widths are distinct and in the snapshot endpoint's 160-1920
+    range (it clamps anything else, so the mix wouldn't be what it says)."""
     m = MIX_RE.fullmatch(spec or "")
     if not m:
         raise ValueError(f"--mix must be PAGES,POPUPS_EACH,HISTORY,W1/W2/..., got {spec!r}")
@@ -394,8 +404,8 @@ def parse_mix(spec):
         if mix[k] > cap:
             raise ValueError(f"--mix {k} {mix[k]} > {cap}")
     w = mix["widths"]
-    if len(w) > 8 or len(set(w)) != len(w) or not all(16 <= x <= 4096 for x in w):
-        raise ValueError(f"--mix widths must be 1-8 distinct values in 16-4096, got {w}")
+    if len(w) > 8 or len(set(w)) != len(w) or not all(WIDTH_MIN <= x <= WIDTH_MAX for x in w):
+        raise ValueError(f"--mix widths must be 1-8 distinct values in {WIDTH_MIN}-{WIDTH_MAX}, got {w}")
     return mix
 
 
@@ -530,6 +540,35 @@ def stress21_ok(before, after, res, pinned):
 # namespace, never inside the app: its threads would count against the
 # app's 128-pid cgroup and starve the app it is measuring (an in-app
 # generator once filled pids 128/128 by itself).
+CLEANUP_SH = r'''
+d=@DIR@; g=@GEN@; bad=
+docker rm -f "$g" >/dev/null 2>&1
+if left=$(docker ps -aq --filter "name=^$g\$"); then
+  [ -n "$left" ] && bad="$bad container"
+else
+  bad="$bad docker-ps-failed"
+fi
+if [ -s "$d/samples.pids" ]; then
+  : > "$d/samples.stop"
+  pids=$(cat "$d/samples.pids")
+  kill $pids 2>/dev/null
+  n=0
+  while :; do
+    alive=
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+    [ -z "$alive" ] && break
+    n=$((n+1))
+    if [ $n -eq 30 ]; then kill -9 $alive 2>/dev/null; fi
+    if [ $n -ge 50 ]; then bad="$bad pids:$alive"; break; fi
+    sleep 0.1
+  done
+fi
+rm -rf "$d"
+[ -e "$d" ] && bad="$bad dir"
+if [ -z "$bad" ]; then echo CLEANUP OK; else echo "CLEANUP LEFT$bad"; fi
+'''
+
+
 GEN21_SH = r'''#!/bin/sh
 # usage: gen21.sh <app> <site> <run dir> <container name> discover|burst
 app="$1"; site="$2"; dir="$3"; name="$4"; mode="$5"
@@ -557,10 +596,12 @@ def _last_json(out, err, what):
 
 def stress21():
     """Pin the camera list, restart Cameras through the supervisor, run the
-    burst against the cold app and gate it. Always writes one evidence row
-    and removes the run's files and generator container."""
+    burst as the harness's first traffic after the restart, and gate it.
+    Always writes one evidence row and removes the run's files, processes
+    and generator container; a cleanup that can't be confirmed makes the
+    result unclear."""
     run = Run()
-    data = {"run": run.id, "tool_commit": None, "version": None, "start": "cold",
+    data = {"run": run.id, "tool_commit": None, "version": None, "start": "first-after-restart",
             "mix": current_mix(), "verdict": "unclear"}
     hub = None
     try:
@@ -610,10 +651,14 @@ def stress21():
     finally:
         if hub is not None:
             try:
-                out, _ = hub.sudo(run.cleanup_cmd())
-                data["cleanup"] = "ok" if "CLEANUP OK" in out else f"left: {out.strip()[-200:]!r}"
+                out, _ = hub.sudo("sh -s", stdin=run.cleanup_script())
+                lines = out.strip().splitlines()
+                data["cleanup"] = "ok" if lines and lines[-1] == "CLEANUP OK" else f"left: {out.strip()[-200:]!r}"
             except Exception as err:
                 data["cleanup"] = f"failed: {err}"[:300]
+            if data["cleanup"] != "ok":
+                data["verdict"] = "unclear"
+                data["error"] = (data.get("error") or "cleanup not confirmed: " + data["cleanup"])[:500]
         write_row(data)
         after = data.get("after") or {}
         print("stress21:", data["verdict"], data.get("error") or "", "peak", after.get("peak"),
@@ -626,7 +671,7 @@ def stress21():
 
 def parse_args(argv):
     ap = argparse.ArgumentParser(prog="stress21.py", allow_abbrev=False,
-                                 description="Cold-start stress gate for Cameras on homehub.mi.")
+                                 description="Stress gate for Cameras on homehub.mi (first traffic after a restart).")
     ap.add_argument("--mix", help="PAGES,POPUPS_EACH,HISTORY,W1/W2/... (default 8,2,20,160/320/640/1280)")
     args = ap.parse_args(argv)
     if args.mix is not None:
@@ -642,7 +687,7 @@ def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.mix is not None:
         set_mix(args.mix)
-    return 0 if stress21()["verdict"] == "pass" else 1
+    return {"pass": 0, "fail": 1}.get(stress21()["verdict"], 2)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -159,7 +160,8 @@ class CgroupProbe(unittest.TestCase):
     runs (sh -c "..."), minus sudo itself, against a fake cgroup tree."""
 
     def setUp(self):
-        d = self.d = tempfile.mkdtemp()
+        self.top = tempfile.mkdtemp()  # holds the fake docker's state; self.d is the run dir
+        d = self.d = os.path.join(self.top, "run")
         os.makedirs(os.path.join(d, "bin"))
         docker = os.path.join(d, "bin", "docker")
         # inspect: the id, or the instance (id@StartedAt@Running) from a file.
@@ -172,7 +174,10 @@ class CgroupProbe(unittest.TestCase):
             '#!/bin/sh\nif [ "$1" = inspect ]; then case "$*" in *StartedAt*) '
             f'if [ -e "{self.hold}" ]; then s=$CG118_SAMPLES; n=0; '
             'while [ ! -e "$s.ms" ] && [ $n -lt 100 ]; do [ -e "$s.stop" ] && n=$((n+1)); sleep 0.01; done; fi; '
-            f'cat "{self.inst}" ;; *) echo abc123 ;; esac; else shift; "$@"; fi\n')
+            f'cat "{self.inst}" ;; *) echo abc123 ;; esac; '
+            f'elif [ "$1" = ps ]; then [ -e "{self.top}/psfail" ] && exit 1; cat "{self.top}/psout" 2>/dev/null; exit 0; '
+            f'elif [ "$1" = rm ]; then : > "{self.top}/rm_called"; exit 0; '
+            'else shift; "$@"; fi\n')
         os.chmod(docker, 0o755)
         self.scope = os.path.join(d, "cg", "docker-abc123.scope")
         os.makedirs(self.scope)
@@ -378,6 +383,40 @@ class CgroupProbe(unittest.TestCase):
         self.assertNotIn("sampler_ready", got)
         self.assertTrue([e for e in s21.cg_errors(got, got) if "before the load" in e])
 
+    def cleanup(self):
+        r = subprocess.run([shutil.which("sh"), "-s"], input=self.run.cleanup_script(), capture_output=True,
+                           text=True, env=self.env, timeout=30)
+        return r.stdout.strip().splitlines()[-1]
+
+    def test_cleanup_stops_the_load_before_removing_the_run(self):
+        line = s21.sudo_line(self.run.cg_load().replace(s21.CG_ROOT, os.path.join(self.d, "cg")) + "sleep 30")
+        load = subprocess.Popen(line[len("sudo -S -p '' "):], shell=True, executable=shutil.which("sh"),
+                                env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: load.poll() is None and load.kill())
+        pidfile = os.path.join(self.d, "samples.pids")
+        for _ in range(500):
+            if os.path.exists(pidfile) and len(open(pidfile).read().split()) == 3:
+                break
+            time.sleep(0.01)
+        pids = [int(p) for p in open(pidfile).read().split()]
+        self.assertEqual(len(pids), 3)
+        self.assertEqual(self.cleanup(), "CLEANUP OK")
+        load.wait(timeout=10)
+        for p in pids:
+            with self.assertRaises(ProcessLookupError, msg=p):
+                os.kill(p, 0)
+        self.assertFalse(os.path.exists(self.d))
+        self.assertTrue(os.path.exists(os.path.join(self.top, "rm_called")))
+
+    def test_cleanup_is_not_ok_when_docker_cant_confirm(self):
+        open(os.path.join(self.top, "psfail"), "w").close()
+        self.assertEqual(self.cleanup(), "CLEANUP LEFT docker-ps-failed")
+
+    def test_cleanup_is_not_ok_while_the_generator_is_listed(self):
+        with open(os.path.join(self.top, "psout"), "w") as f:
+            f.write("0123abcd\n")
+        self.assertEqual(self.cleanup(), "CLEANUP LEFT container")
+
     def test_missing_event_counters_are_unclear(self):
         base = "current 1\nlimit 201326592\ncontainer abc\ninstance abc@2026-12-05T02:00:00.123456789Z@true\nmax 0\nhigh 0\noom 0\noom_kill 0\npids_events 0\n"
         s21.parse_cgroup(base)
@@ -403,6 +442,7 @@ class FakeHub:
     def __init__(self, version, restart="RESTART 302 ['Restarted.']\n", fail=None, roster=("c1", "c2")):
         self.v, self.restart, self.fail, self.roster = version, restart, fail, list(roster)
         self.log, self.files, self.dirs = [], {}, []
+        self.cleanup_reply = "CLEANUP OK\n"
 
     def version(self):
         return self.v
@@ -415,10 +455,10 @@ class FakeHub:
         self.files[path] = text
         self.log.append(("put", path))
 
-    def step(self, cmd):
+    def step(self, cmd, stdin=""):
         if "manage.py shell" in cmd:
             return "restart"
-        if "cleanup" in cmd or "docker rm -f" in cmd:
+        if cmd == "sh -s" and "CLEANUP OK" in stdin:
             return "cleanup"
         if "cg118.sh load" in cmd:
             return "burst"
@@ -429,7 +469,7 @@ class FakeHub:
         return "other"
 
     def sudo(self, cmd, stdin="", timeout=90):
-        step = self.step(cmd)
+        step = self.step(cmd, stdin)
         self.log.append((step, cmd, stdin))
         if step == self.fail:
             return "garbage\n", "boom"
@@ -438,7 +478,9 @@ class FakeHub:
         if step == "snap":
             return SNAP, ""
         if step == "cleanup":
-            return "CLEANUP OK\n", ""
+            if isinstance(self.cleanup_reply, Exception):
+                raise self.cleanup_reply
+            return self.cleanup_reply, ""
         if step == "discover":
             return json.dumps({"roster": self.roster, "status": 200}) + "\n", ""
         if step == "burst":
@@ -472,7 +514,7 @@ class RunFlow(unittest.TestCase):
         with open(self.out) as f:
             return [json.loads(l) for l in f]
 
-    def test_a_good_run_pins_the_cameras_before_a_cold_restart(self):
+    def test_a_good_run_pins_the_cameras_before_the_restart(self):
         hub = FakeHub("9.9.9b1")
         data = self.go(hub)
         self.assertEqual(data["verdict"], "pass", data.get("errors"))
@@ -498,18 +540,18 @@ class RunFlow(unittest.TestCase):
         self.assertTrue(all(f.startswith(d + "/") for f in hub.files))
         self.assertEqual(json.loads(hub.files[d + "/roster.json"]), ["c1", "c2"])
         self.assertEqual(hub.files[d + "/stress21.py"], s21.stress21_py())
-        self.assertIn(d, [e for e in hub.log if e[0] == "cleanup"][0][1])
+        self.assertIn(d, [e for e in hub.log if e[0] == "cleanup"][0][2])
         (row,) = self.rows()
         self.assertEqual((row["tool_commit"], row["version"], row["start"], row["verdict"], row["cleanup"]),
-                         ("f" * 40, "9.9.9b1", "cold", "pass", "ok"))
+                         ("f" * 40, "9.9.9b1", "first-after-restart", "pass", "ok"))
         self.assertEqual(row["roster"], ["c1", "c2"])
 
     def test_each_run_gets_its_own_directory_and_generator(self):
         a, b = s21.Run(), s21.Run()
         self.assertNotEqual(a.dir, b.dir)
         self.assertNotEqual(a.gen, b.gen)
-        self.assertIn(f"docker rm -f {a.gen}", a.cleanup_cmd())
-        self.assertIn(f"rm -rf {a.dir}", a.cleanup_cmd())
+        self.assertIn(f"d={a.dir}; g={a.gen};", a.cleanup_script())
+        self.assertNotIn("@", a.cleanup_script())
         self.assertIn(a.gen, a.gen_cmd("burst"))
 
     def test_every_abort_writes_an_unclear_row_and_cleans_up(self):
@@ -524,6 +566,25 @@ class RunFlow(unittest.TestCase):
             self.assertEqual(row["cleanup"], "ok", fail)
             if fail != "burst":
                 self.assertNotIn("burst", hub.steps(), fail)
+
+    def test_an_unconfirmed_cleanup_makes_the_result_unclear(self):
+        for reply in ("CLEANUP LEFT container\n", "CLEANUP LEFT docker-ps-failed\n", "", "garbage\n",
+                      "CLEANUP OK\nCLEANUP LEFT dir\n", OSError("ssh dropped")):
+            hub = FakeHub("9.9.9b1")
+            hub.cleanup_reply = reply
+            data = self.go(hub)
+            self.assertEqual(data["verdict"], "unclear", reply)
+            self.assertIn("cleanup", data["error"])
+            (row,) = self.rows()
+            self.assertEqual(row["verdict"], "unclear", reply)
+            self.assertNotEqual(row["cleanup"], "ok", reply)
+        with mock.patch.object(s21, "stress21", return_value={"verdict": "unclear"}):
+            self.assertEqual(s21.main([]), 2)
+
+    def test_rows_and_readme_dont_claim_a_cold_app(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")) as f:
+            self.assertNotIn("cold", f.read().lower())
+        self.assertNotIn('"cold"', open(s21.__file__).read())
 
     def test_a_wrong_version_aborts_before_any_app_work(self):
         hub = FakeHub("2.8.0b20")
@@ -648,7 +709,9 @@ class Cli(unittest.TestCase):
                      ["--mix", "1,2"], ["--mix", "0,1,1,640"], ["--mix", "1,1,1,"], ["--mix", "1,1,1,abc"],
                      ["--mix", "1,1,1,640/640"], ["--mix", "1,1,1,8"], ["--mix", "1,1,1,9000"],
                      ["--mix", "65,1,1,640"], ["--mix", "1,9,1,640"], ["--mix", "1,1,129,640"],
-                     ["--mix", " 1,1,1,640"], ["--mix", "1,1,1,640/"], ["--mix", "1,-1,1,640"]):
+                     ["--mix", " 1,1,1,640"], ["--mix", "1,1,1,640/"], ["--mix", "1,-1,1,640"],
+                     ["--mix", "1,1,1,159"], ["--mix", "1,1,1,1921"], ["--mix", "1,1,1,100/640"],
+                     ["--mix", "1,1,1,640/4096"]):
             with self.assertRaises(SystemExit, msg=argv) as cm:
                 self.call(argv)
             self.assertEqual(cm.exception.code, 2, argv)
@@ -660,6 +723,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(s21.current_mix(), {"pages": 3, "popups_each": 1, "history": 7, "widths": [160, 640]})
         rc, run = self.call([])
         self.assertEqual(rc, 0)
+        rc, run = self.call(["--mix", "1,1,1,160/1920"])
+        self.assertEqual(s21.current_mix()["widths"], [160, 1920])
 
 
 class ToolCommit(unittest.TestCase):

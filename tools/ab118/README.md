@@ -4,10 +4,12 @@ A developer tool, not part of the app: it isn't packaged, linted or run by
 app CI, and changing it doesn't release anything.
 
 It fires the app's real request mix at once (page loads, pop-ups, live stills
-at several widths, history stills) at a cold Cameras on the Mercer Island hub:
-it reads and pins the camera list from the page first, restarts Cameras
-through Settings -> Apps (the supervisor), waits on the unsigned
-`/_bdh/health` probe, and the burst is the first work the new process does.
+at several widths, history stills) at Cameras on the Mercer Island hub. It
+reads and pins the camera list from the page first, restarts Cameras through
+Settings -> Apps (the supervisor), waits on the unsigned `/_bdh/health`
+probe, and then the burst is the harness's first traffic to the new process
+(rows say `"start": "first-after-restart"`). That doesn't mean nothing is
+warm: the app may register streams or fetch stills on its own at start-up.
 It passes only if:
 
 - every page and pop-up is 200, live stills 200/204/503 and history stills
@@ -37,14 +39,16 @@ python tools/ab118/stress21.py --mix 4,1,10,320/640 # pages,popups_each,history,
 ```
 
 `--mix` is checked before anything touches the hub: pages 1-64, pop-ups per
-camera 1-8, history 1-128, 1-8 distinct widths in 16-4096. Unknown flags are
-an error.
+camera 1-8, history 1-128, and 1-8 distinct widths in 160-1920 (the snapshot
+endpoint clamps anything else). Unknown flags are an error.
 
 It needs `paramiko` and ssh key access to `homehub.mi`. Each run stages its
 files in its own `/tmp/ab118-<run id>/` on the hub and names its generator
-container `ab118-gen-<run id>`; both are removed when the run ends, however it
-ends. Every run appends one JSON line (run id, commit, version, mix, camera
-list, counters, results, verdict `pass`/`fail`/`unclear`, error, cleanup) to
+container `ab118-gen-<run id>`. When the run ends, however it ends, it stops
+the generator, then the load's samplers and workload, then removes the
+directory; if that can't be confirmed the verdict is `unclear`. Every run
+appends one JSON line (run id, commit, version, mix, camera list, counters,
+results, verdict `pass`/`fail`/`unclear`, error, cleanup) to
 `tools/ab118/stress21.jsonl`, which is git-ignored. Exit code 0 is pass, 1
 fail, 2 unclear or a bad argument.
 
