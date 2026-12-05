@@ -183,8 +183,9 @@ class CgroupProbe(unittest.TestCase):
             f'cat "{self.inst}" ;; *) echo abc123 ;; esac; '
             f'elif [ "$1" = ps ]; then [ -e "{self.top}/psfail" ] && exit 1; cat "{self.top}/psout" 2>/dev/null; '
             # a launcher still running can still create the container
-            f'[ -s "{self.top}/launcher" ] && kill -0 $(cat "{self.top}/launcher") 2>/dev/null && echo 0123abcd; exit 0; '
+            f'[ -s "{self.top}/launcher" ] && kill -s 0 -- -$(cat "{self.top}/launcher") 2>/dev/null && echo 0123abcd; exit 0; '
             f'elif [ "$1" = rm ]; then : > "{self.top}/rm_called"; exit 0; '
+            f'elif [ "$1" = run ]; then : > "{self.top}/run_called"; exit 0; '
             'else shift; "$@"; fi\n')
         os.chmod(docker, 0o755)
         self.scope = os.path.join(d, "cg", "docker-abc123.scope")
@@ -196,6 +197,8 @@ class CgroupProbe(unittest.TestCase):
             self.write(name, text)
         self.script = os.path.join(d, "cg118.sh")
         open(self.script, "w").write(s21.CG_SH)
+        open(os.path.join(d, "own.sh"), "w").write(s21.OWN_SH)
+        open(os.path.join(d, "gen21.sh"), "w").write(s21.GEN21_SH)
         self.run = s21.Run()
         self.run.dir = d
         self.env = dict(os.environ, CG118_SAMPLES=os.path.join(d, "samples"),
@@ -230,7 +233,8 @@ class CgroupProbe(unittest.TestCase):
         self.assertEqual(got["instance"], "abc123@2026-12-05T02:00:00.123456789Z@true")
         # Nothing in the hub-side command is left for the outer shell to expand.
         run = s21.Run()
-        self.assertNotIn("$", run.cg_cmd() + run.cg_load() + run.gen_cmd("burst"))
+        self.assertNotIn("$", run.cg_cmd() + run.owned(run.cg_load() + run.gen_cmd("burst"))
+                         + run.owned(run.gen_cmd("discover")))
         with self.assertRaises(s21.Abort):
             s21.parse_cgroup("peak\nlimit 5\n")
 
@@ -396,28 +400,95 @@ class CgroupProbe(unittest.TestCase):
                            text=True, env=self.env, timeout=30)
         return r.stdout.strip().splitlines()[-1]
 
-    def test_cleanup_stops_the_load_before_removing_the_run(self):
-        line = s21.sudo_line(self.run.cg_load().replace(s21.CG_ROOT, os.path.join(self.d, "cg")) + "sleep 30")
-        load = subprocess.Popen(line[len("sudo -S -p '' "):], shell=True, executable=shutil.which("sh"),
-                                env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: load.poll() is None and load.kill())
-        pidfile = os.path.join(self.d, "samples.pids")
+    def start(self, cmd, **env):
+        """Start cmd as the hub would: owned by the run, through sh -c."""
+        line = s21.sudo_line(self.run.owned(cmd).replace(s21.CG_ROOT, os.path.join(self.d, "cg")))
+        proc = subprocess.Popen(line[len("sudo -S -p '' "):], shell=True, executable=shutil.which("sh"),
+                                env=dict(self.env, **env), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate()))
+        return proc
+
+    def groups(self):
+        path = os.path.join(self.d, "groups")
+        return [line.split() for line in open(path).read().splitlines()] if os.path.exists(path) else []
+
+    def wait_for(self, check, what):
         for _ in range(500):
-            if os.path.exists(pidfile) and len(open(pidfile).read().splitlines()) == 4:
-                break
+            if check():
+                return
             time.sleep(0.01)
-        rows = [line.split() for line in open(pidfile).read().splitlines()]
-        # the load shell itself, the two samplers and the workload, each with its start time
-        self.assertEqual([len(r) for r in rows], [2, 2, 2, 2])
-        pids = [int(r[0]) for r in rows]
-        self.assertEqual([r[1] for r in rows], [start_time(p) for p in pids])
+        self.fail(what)
+
+    def members(self, pgid):
+        out = []
+        for e in os.listdir("/proc"):
+            try:
+                with open(f"/proc/{e}/stat") as f:
+                    rest = f.read().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            if e.isdigit() and int(rest[2]) == pgid and rest[0] != "Z":
+                out.append(int(e))
+        return out
+
+    def test_cleanup_stops_the_whole_load_before_removing_the_run(self):
+        load = self.start(self.run.cg_load() + "sh -c 'sleep 30 & sleep 30 & wait'")
+        self.wait_for(lambda: self.groups() and len(self.members(int(self.groups()[0][0]))) >= 6,
+                      "the load never started")
+        (leader, start), = self.groups()
+        self.assertEqual(start, start_time(int(leader)))
+        procs = self.members(int(leader))
         self.assertEqual(self.cleanup(), "CLEANUP OK")
         load.wait(timeout=10)
-        for p in pids:
+        self.assertEqual(self.members(int(leader)), [])
+        for p in procs:
             with self.assertRaises(ProcessLookupError, msg=p):
                 os.kill(p, 0)
         self.assertFalse(os.path.exists(self.d))
         self.assertTrue(os.path.exists(os.path.join(self.top, "rm_called")))
+
+    def held(self):
+        """A launcher paused after it started but before it recorded itself."""
+        hold = os.path.join(self.top, "hold")
+        open(hold, "w").close()
+        ran = os.path.join(self.top, "ran")
+        proc = self.start(f"touch {ran}", CG118_HOLD=hold)
+        self.wait_for(lambda: os.path.exists(hold + ".at"), "the launcher never started")
+        return proc, hold, ran
+
+    def test_a_launcher_cleanup_raced_starts_nothing(self):
+        proc, hold, ran = self.held()
+        self.assertEqual(self.cleanup(), "CLEANUP OK")
+        os.remove(hold)
+        out, _ = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 98)
+        self.assertIn("AB118 ABORTED", out)
+        self.assertFalse(os.path.exists(ran))
+
+    def test_a_launcher_cleanup_raced_starts_nothing_when_the_run_is_kept(self):
+        open(os.path.join(self.top, "psfail"), "w").close()
+        proc, hold, ran = self.held()
+        self.assertEqual(self.cleanup(), f"CLEANUP LEFT docker-ps-failed (kept {self.d})")
+        os.remove(hold)
+        out, _ = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 98)
+        self.assertIn("AB118 ABORTED", out)
+        self.assertFalse(os.path.exists(ran))
+
+    def test_the_generator_starts_no_container_once_cleanup_began(self):
+        open(os.path.join(self.d, "abort"), "w").close()
+        r = subprocess.run([shutil.which("sh"), os.path.join(self.d, "gen21.sh"), s21.APP, s21.SITE, self.d,
+                            self.run.gen, "burst"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 98)
+        self.assertFalse(os.path.exists(os.path.join(self.top, "run_called")))
+
+    def test_only_a_group_leader_may_launch(self):
+        ran = os.path.join(self.top, "ran")
+        r = subprocess.run([shutil.which("sh"), os.path.join(self.d, "own.sh"), self.d, "touch", ran],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 98)
+        self.assertFalse(os.path.exists(ran))
 
     def test_cleanup_is_not_ok_when_docker_cant_confirm_and_keeps_the_run(self):
         open(os.path.join(self.top, "psfail"), "w").close()
@@ -431,23 +502,23 @@ class CgroupProbe(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.d))
 
     def record(self, pid, start):
-        with open(os.path.join(self.d, "samples.pids"), "a") as f:
+        with open(os.path.join(self.d, "groups"), "a") as f:
             f.write(f"{pid} {start}\n")
 
     def spawn(self, *argv):
-        """A process reaped as soon as it dies, as the hub's shell reaps its jobs
-        (an unreaped zombie still counts as alive)."""
-        proc = subprocess.Popen(list(argv))
+        """A group leader reaped as soon as it dies, as the hub's shell reaps
+        its jobs (an unreaped zombie still counts as alive)."""
+        proc = subprocess.Popen(list(argv), start_new_session=True)
         reaper = threading.Thread(target=proc.wait, daemon=True)
         reaper.start()
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), reaper.join(5)))
         return proc
 
     def test_cleanup_stops_the_launcher_before_checking_docker(self):
-        launcher = self.spawn("sleep", "30")
+        launcher = self.start("sleep 30")
+        self.wait_for(self.groups, "the launcher never recorded itself")
         with open(os.path.join(self.top, "launcher"), "w") as f:
-            f.write(str(launcher.pid))
-        self.record(launcher.pid, start_time(launcher.pid))
+            f.write(self.groups()[0][0])
         self.assertEqual(self.cleanup(), "CLEANUP OK")
         self.assertIsNotNone(launcher.wait(timeout=5))
         self.assertFalse(os.path.exists(self.d))
@@ -460,7 +531,7 @@ class CgroupProbe(unittest.TestCase):
 
     def test_a_process_that_wont_go_keeps_the_run(self):
         """A zombie can't be killed: it stays, so the directory stays."""
-        stuck = subprocess.Popen(["true"])
+        stuck = subprocess.Popen(["true"], start_new_session=True)
         self.addCleanup(stuck.wait)
         for _ in range(200):
             with open(f"/proc/{stuck.pid}/stat") as f:

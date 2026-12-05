@@ -46,8 +46,11 @@ It needs `paramiko` and ssh key access to `homehub.mi`. Each run stages its
 files in its own `/tmp/ab118-<run id>/` on the hub and names its generator
 container `ab118-gen-<run id>`. When the run ends, however it ends, it:
 
-1. stops the launcher, the load's samplers and the workload, each recorded as
-   pid plus start time, killing only a process whose start time still matches;
+1. marks the run aborted, then kills each process group the run owns. Every
+   hub command that starts processes runs under `setsid -w` through `own.sh`,
+   which records its group (leader pid plus start time) before anything starts
+   and starts nothing once the run is marked aborted, so a launcher cleanup
+   races either gets killed or never starts;
 2. then removes the generator container and checks `docker ps` no longer
    lists it;
 3. deletes the run directory only if every check passed.

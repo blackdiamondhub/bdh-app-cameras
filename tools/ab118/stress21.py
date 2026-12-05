@@ -143,16 +143,23 @@ class Run:
         return f"CG118_SAMPLES={self.dir}/samples sh {self.dir}/cg118.sh snap {APP}"
 
     def cg_load(self):
-        return f"CG118_SAMPLES={self.dir}/samples sh {self.dir}/cg118.sh load {APP} {CG_ROOT} "
+        return f"env CG118_SAMPLES={self.dir}/samples sh {self.dir}/cg118.sh load {APP} {CG_ROOT} "
+
+    def owned(self, cmd):
+        """Run cmd as a new process group that the run owns: own.sh records
+        the group before anything starts, and refuses to start once cleanup
+        has begun. Cleanup kills the whole group."""
+        return f"setsid -w sh {self.dir}/own.sh {self.dir} {cmd}"
 
     def gen_cmd(self, mode):
         return f"sh {self.dir}/gen21.sh {APP} {SITE} {self.dir} {self.gen} {mode}"
 
     def cleanup_script(self):
         """Run with `sh -s` (stdin), so nothing is expanded by the outer
-        shell. Stops the generator (the workload), then the load's own
-        processes (samplers, monitor, workload shell), then removes the run
-        directory. Prints CLEANUP OK only if every check succeeded."""
+        shell. Stops the run's process groups (launchers, samplers,
+        workload), then removes the generator container and checks it is
+        gone, then removes the run directory. Prints CLEANUP OK only if
+        every check succeeded; otherwise keeps the directory."""
         return CLEANUP_SH.replace("@DIR@", self.dir).replace("@GEN@", self.gen)
 
 
@@ -170,15 +177,11 @@ id=$(docker inspect -f '{{.Id}}' "$c") || exit 1
 d="$root/docker-$id.scope"
 s=${CG118_SAMPLES:-/tmp/cg118.samples}
 # One running instance: a restart keeps the id but not StartedAt.
-# A process's start time (/proc/<pid>/stat field 22, read after the comm
-# field): with the pid, its identity, so cleanup never kills a reused pid.
-st() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
 inst() { docker inspect -f '{{.Id}}@{{.State.StartedAt}}@{{.State.Running}}' "$c" 2>/dev/null; }
 if [ "$mode" = load ]; then
   shift 3
-  rm -f "$s" "$s.stop" "$s.ms" "$s.fail" "$s.inst" "$s.ifail" "$s.ready" "$s.pids"
+  rm -f "$s" "$s.stop" "$s.ms" "$s.fail" "$s.inst" "$s.ifail" "$s.ready"
   : > "$s"; : > "$s.fail"; : > "$s.inst"; : > "$s.ifail"
-  echo "$$ $(st $$)" >> "$s.pids"
   (
     rd() {
       v=
@@ -202,7 +205,6 @@ if [ "$mode" = load ]; then
     echo $(( ($(date +%s%N) - t0) / 1000000 )) > "$s.ms"
   ) &
   pid=$!
-  echo "$pid $(st $pid)" >> "$s.pids"
   (
     ck() {
       v=$(inst)
@@ -215,7 +217,6 @@ if [ "$mode" = load ]; then
     ck
   ) &
   ipid=$!
-  echo "$ipid $(st $ipid)" >> "$s.pids"
   # The load starts only once memory.current has been read: a sampler that
   # starts late would miss the load's first spike.
   n=0
@@ -227,10 +228,7 @@ if [ "$mode" = load ]; then
     echo "CG118 SAMPLER NOT READY"
     exit 97
   fi
-  "$@" &
-  wpid=$!
-  echo "$wpid $(st $wpid)" >> "$s.pids"
-  wait $wpid; rc=$?
+  "$@"; rc=$?
   : > "$s.stop"; wait $pid; wait $ipid; rm -f "$s.stop"
   exit $rc
 fi
@@ -544,31 +542,53 @@ def stress21_ok(before, after, res, pinned):
 # namespace, never inside the app: its threads would count against the
 # app's 128-pid cgroup and starve the app it is measuring (an in-app
 # generator once filled pids 128/128 by itself).
+# Every command that starts processes on the hub runs through own.sh under
+# `setsid -w`, so it and everything it starts (samplers, workload, the
+# generator's docker run) share one process group, recorded with the
+# leader's start time before any child exists. Recording comes before the
+# abort check, and cleanup writes abort before reading the records, so a
+# launcher either is recorded in time to be killed or sees abort and starts
+# nothing. CG118_HOLD is a test hook that pauses before the record.
+OWN_SH = r'''#!/bin/sh
+# usage: setsid -w sh own.sh <run dir> <command...>
+d="$1"; shift
+st() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+pg() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f3; }
+if [ -n "$CG118_HOLD" ]; then
+  : > "$CG118_HOLD.at"
+  while [ -e "$CG118_HOLD" ]; do sleep 0.01; done
+fi
+[ "$(pg $$)" = "$$" ] || { echo "AB118 NOT A GROUP LEADER"; exit 98; }
+echo "$$ $(st $$)" >> "$d/groups" 2>/dev/null || { echo "AB118 ABORTED"; exit 98; }
+if [ -e "$d/abort" ] || [ ! -d "$d" ]; then echo "AB118 ABORTED"; exit 98; fi
+exec "$@"
+'''
+
+
 CLEANUP_SH = r'''
-# 1. Stop the launcher and workers (recorded as "pid starttime" in
-#    samples.pids), killing only processes whose start time still matches.
+# 1. Mark the run aborted, then stop every process group it owns (killing a
+#    group only if its leader is gone or is still the recorded process).
 # 2. Then remove the generator container and confirm with docker ps.
 # 3. Delete the run directory only if every check passed; otherwise keep it.
 d=@DIR@; g=@GEN@; bad=
 st() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
-ours() { [ -n "$2" ] && [ "$(st "$1")" = "$2" ]; }
-signal() {
-  [ -s "$d/samples.pids" ] || return 0
-  while read p t; do ours "$p" "$t" && kill "$1" "$p" 2>/dev/null; done < "$d/samples.pids"
-  return 0
-}
 live() {
-  [ -s "$d/samples.pids" ] || return 0
-  while read p t; do ours "$p" "$t" && printf ' %s' "$p"; done < "$d/samples.pids"
+  [ -s "$d/groups" ] || return 0
+  while read p t; do
+    [ -n "$t" ] || continue
+    # a live leader with another start time is a reused pid, not ours
+    [ -e "/proc/$p" ] && [ "$(st "$p")" != "$t" ] && continue
+    kill -s 0 -- "-$p" 2>/dev/null && printf ' %s' "$p"
+  done < "$d/groups"
   return 0
 }
 if [ -d "$d" ]; then
-  : > "$d/samples.stop"
-  signal -TERM
+  : > "$d/abort"; : > "$d/samples.stop"
   n=0
   while a=$(live); [ -n "$a" ]; do
+    sig=TERM; [ $n -ge 30 ] && sig=KILL
+    [ $n -eq 0 ] || [ $n -eq 30 ] && for p in $a; do kill -s $sig -- "-$p" 2>/dev/null; done
     n=$((n+1))
-    [ $n -eq 30 ] && signal -KILL
     if [ $n -ge 50 ]; then bad="$bad pids:$a"; break; fi
     sleep 0.1
   done
@@ -591,15 +611,15 @@ GEN21_SH = r'''#!/bin/sh
 # usage: gen21.sh <app> <site> <run dir> <container name> discover|burst
 app="$1"; site="$2"; dir="$3"; name="$4"; mode="$5"
 img=$(docker inspect -f '{{.Config.Image}}' "$app") || exit 1
+# cleanup has begun: start nothing (the name is fixed per run, so a docker
+# run that slips past this is still caught by cleanup's docker ps check)
+[ -e "$dir/abort" ] && { echo "AB118 ABORTED"; exit 98; }
 env="$dir/gen.env"; : > "$env"; chmod 600 "$env"
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$app" | grep -E '^BDH_[A-Z_]*=' > "$env"
 docker run --rm --name "$name" --network "container:$app" --env-file "$env" --tmpfs /tmp --tmpfs /data \
   -v "$dir/stress21.py:/opt/stress21.py:ro" -v "$dir/roster.json:/opt/roster.json:ro" -w /tmp \
-  --entrypoint python "$img" /opt/stress21.py "$site" "$mode" /opt/roster.json &
-lpid=$!
-# The launcher, so cleanup can stop it before checking for the container.
-echo "$lpid $(sed 's/.*) //' "/proc/$lpid/stat" 2>/dev/null | cut -d' ' -f20)" >> "$dir/samples.pids"
-wait $lpid; rc=$?; rm -f "$env"; exit $rc
+  --entrypoint python "$img" /opt/stress21.py "$site" "$mode" /opt/roster.json
+rc=$?; rm -f "$env"; exit $rc
 '''
 
 
@@ -635,9 +655,10 @@ def stress21():
         hub.mkdir(run.dir)
         hub.put_host(run.path("cg118.sh"), CG_SH)
         hub.put_host(run.path("gen21.sh"), GEN21_SH)
+        hub.put_host(run.path("own.sh"), OWN_SH)
         hub.put_host(run.path("stress21.py"), stress21_py())
         hub.put_host(run.path("roster.json"), "[]")
-        found = _last_json(*hub.sudo(run.gen_cmd("discover"), timeout=120), "discover")
+        found = _last_json(*hub.sudo(run.owned(run.gen_cmd("discover")), timeout=120), "discover")
         roster = found.get("roster") or []
         if found.get("status") != 200 or not roster:
             raise Abort(f"no camera list from the page: {found!r}"[:300])
@@ -651,7 +672,7 @@ def stress21():
         else:
             raise Abort("cameras did not come back after the restart")
         before = cgroup(hub, run)
-        out, err = hub.sudo(run.cg_load() + run.gen_cmd("burst"), timeout=240)
+        out, err = hub.sudo(run.owned(run.cg_load() + run.gen_cmd("burst")), timeout=240)
         if "CG118 SAMPLER NOT READY" in out:
             raise Abort("memory.current could not be sampled, so the load didn't run")
         res = _last_json(out, err, "burst")
