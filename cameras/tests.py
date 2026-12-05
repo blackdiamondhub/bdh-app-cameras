@@ -1,8 +1,11 @@
 import json
+import threading
 import unittest
 import urllib.request
 import urllib.parse
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, Client, override_settings, tag
+from django.test.testcases import LiveServerThread
+from django.core.servers.basehttp import ThreadedWSGIServer
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.contrib.auth.models import User
 from django.utils.functional import classproperty
@@ -2275,11 +2278,64 @@ class WebsocketFront:
             await conn.close()
 
 
+_LIVE_DB = threading.RLock()
+
+
+class _OneAtATime:
+    """A WSGI app that runs one request at a time, body and close included.
+
+    With SQLite in memory, the live server hands every request thread the
+    same database connection. Two requests using it at once break its
+    state ("IndexError: pop from empty list" in atomic(), a session read
+    that comes back short), and a session that fails to load is taken as
+    gone: the response deletes the session cookie, and the page's next
+    POST fails its CSRF check (the talk and unlock flakes). The hub's
+    display heartbeat and load reports made overlapping requests common.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    def __call__(self, environ, start_response):
+        with _LIVE_DB:
+            result = self.app(environ, start_response)
+            try:
+                body = b"".join(result)
+            finally:
+                if hasattr(result, "close"):
+                    result.close()  # request_finished uses the connection too
+        return [body]
+
+
+class _OneAtATimeServer(ThreadedWSGIServer):
+    def set_app(self, application):
+        super().set_app(_OneAtATime(application))
+
+
+class _OneAtATimeServerThread(LiveServerThread):
+    server_class = _OneAtATimeServer
+
+
 class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
-    """The live server, with the app's websockets (see :class:`WebsocketFront`)."""
+    """The live server, with the app's websockets (see :class:`WebsocketFront`).
+
+    Requests and the websockets' database calls take turns on the shared
+    in-memory connection (see :class:`_OneAtATime`).
+    """
+    server_thread_class = _OneAtATimeServerThread
 
     @classmethod
     def setUpClass(cls):
+        from asgiref.sync import SyncToAsync
+        from channels.db import DatabaseSyncToAsync
+
+        for kind in (SyncToAsync, DatabaseSyncToAsync):
+            def one_at_a_time(self, *args, _real=kind.thread_handler, **kwargs):
+                with _LIVE_DB:
+                    return _real(self, *args, **kwargs)
+            patcher = patch.object(kind, "thread_handler", one_at_a_time)
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
         super().setUpClass()
         cls.ws_front = WebsocketFront(cls.server_thread.port, cls.server_thread.connections_override)
         cls.addClassCleanup(cls.ws_front.stop)
@@ -2287,6 +2343,50 @@ class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
     @classproperty
     def live_server_url(cls):
         return f"http://{cls.host}:{cls.ws_front.port}"
+
+
+@override_settings(**protect_settings([]))
+class LiveServerOverlapTests(WebsocketLiveServerTestCase):
+    """The class of the talk and unlock flakes: pages whose requests overlap
+    (the hub's display heartbeat and load reports, the page's own diag
+    beacons) must keep their session, so their next POST passes CSRF."""
+
+    def test_overlapping_page_loads_keep_their_session(self):
+        import re
+        import requests
+        from concurrent.futures import ThreadPoolExecutor
+
+        cams = [{'name': 'Test Site', 'host': '192.168.10.1', 'cameras': [
+            {'name': 'Test Cam', 'stream_name': 'test_cam', 'rtsp_url': 'rtsps://x',
+             'rtsp_url_low': '', 'camera_id': 'cam1', 'is_ptz': False, 'ptz_presets': 0}]}]
+        for p in (patch('cameras.views.get_protect_cameras', return_value=cams),
+                  patch('cameras.views._register_streams_with_go2rtc'),
+                  patch('cameras.views._cached_poster', return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+        url = self.live_server_url
+        body = json.dumps({'maxStreams': 1, 'events': []})
+
+        def visit(_):
+            out = []
+            with requests.Session() as s:
+                page = s.get(f'{url}/cameras/', timeout=30)
+                out.append(('page', page.status_code))
+                token = re.search(r"'X-CSRFToken': '([^']+)'", page.text)
+                if not token:
+                    return out + [('no token', None)]
+                for _ in range(3):
+                    r = s.post(f'{url}/cameras/diag/events/', data=body, timeout=30,
+                               headers={'Content-Type': 'application/json',
+                                        'X-CSRFToken': token[1]})
+                    out.append(('post', r.status_code))
+            return out
+
+        with self.assertLogs('cameras.views', 'WARNING'):
+            with ThreadPoolExecutor(16) as pool:
+                results = list(pool.map(visit, range(32)))
+        bad = [r for r in results if r != [('page', 200)] + [('post', 204)] * 3]
+        self.assertEqual(bad, [], f'{len(bad)} of {len(results)} visits failed')
 
 
 @tag('selenium')
