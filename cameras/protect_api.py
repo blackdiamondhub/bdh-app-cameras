@@ -13,8 +13,9 @@ Auth: X-API-KEY header
 import ipaddress
 import logging
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 
 import requests
 import urllib3
@@ -22,6 +23,7 @@ import urllib3
 from django.core.cache import cache as django_cache
 
 from . import config
+from .pool import Pool
 
 logger = logging.getLogger(__name__)
 
@@ -102,48 +104,84 @@ def get_protect_cameras():
             logger.info("Camera cache MISS for %s", host)
             to_fetch.append((i, site))
 
-    # Fetch uncached sites in parallel
+    # One refresh at a time (#118): every concurrent page load on a cold
+    # cache used to start its own pools (sites + 4 per site threads each),
+    # which ran the container out of threads. Later callers wait for the
+    # first and then read what it cached.
     if to_fetch:
-        t0 = time.time()
-        with ThreadPoolExecutor(max_workers=len(to_fetch)) as pool:
-            futures = {}
+        global _refresh_gen, _refresh_failed
+        gen = _refresh_gen
+        with _refresh_lock:
+            # A refresh that finished while we waited answers for us, its
+            # failures too: they aren't cached, and retrying each in turn
+            # would hold every waiting page load for a timeout apiece.
+            failed = _refresh_failed if _refresh_gen != gen else set()
+            still = []
             for i, site in to_fetch:
-                host = site['host']
-                api_key = site['api_key']
-                site_name = site.get('name', host)
-                f = pool.submit(
-                    _fetch_cameras_from_site_ex, host, api_key, site_name,
-                )
-                futures[f] = (i, site)
-
-            for f in as_completed(futures):
-                i, site = futures[f]
-                host = site['host']
-                site_name = site.get('name', host)
-                cameras, complete = f.result()
-                ok = cameras is not None
-                if ok:
-                    cache_key = f'{CACHE_KEY_PREFIX}{host}'
-                    ttl = CACHE_TTL if complete else INCOMPLETE_CACHE_TTL
-                    django_cache.set(cache_key, cameras, ttl)
-                    if complete and site.get('id'):
-                        try:
-                            config.remember_detections(site['id'], cameras)
-                        except Exception:
-                            logger.exception("Could not store the detections for %s", host)
+                cached = django_cache.get(f'{CACHE_KEY_PREFIX}{site["host"]}')
+                if cached is not None or site['host'] in failed:
+                    result_map[i] = {
+                        'id': site.get('id'),
+                        'name': site.get('name', site['host']),
+                        'host': site['host'],
+                        'cameras': cached or [],
+                        'ok': cached is not None,
+                    }
                 else:
-                    cameras = []
-                result_map[i] = {
-                    'id': site.get('id'),
-                    'name': site_name,
-                    'host': host,
-                    'cameras': cameras,
-                    'ok': ok,
-                }
-        logger.info("Fetched cameras from %d site(s) in %.1fs",
-                    len(to_fetch), time.time() - t0)
+                    still.append((i, site))
+            if still:
+                _fetch_sites(still, result_map)
+                _refresh_failed = {site['host'] for i, site in still if not result_map[i]['ok']}
+                _refresh_gen += 1
 
     return [result_map[i] for i in sorted(result_map)]
+
+
+_refresh_lock = threading.Lock()
+_refresh_gen = 0
+_refresh_failed = set()
+
+
+def _fetch_sites(to_fetch, result_map):
+    """Fetch the uncached sites ``to_fetch`` in parallel into ``result_map``."""
+    t0 = time.time()
+    with Pool(len(to_fetch), thread_name_prefix='protect-site') as pool:
+        futures = {}
+        for i, site in to_fetch:
+            host = site['host']
+            api_key = site['api_key']
+            site_name = site.get('name', host)
+            f = pool.submit(
+                _fetch_cameras_from_site_ex, host, api_key, site_name,
+            )
+            futures[f] = (i, site)
+
+        for f in as_completed(futures):
+            i, site = futures[f]
+            host = site['host']
+            site_name = site.get('name', host)
+            cameras, complete = f.result()
+            ok = cameras is not None
+            if ok:
+                cache_key = f'{CACHE_KEY_PREFIX}{host}'
+                ttl = CACHE_TTL if complete else INCOMPLETE_CACHE_TTL
+                django_cache.set(cache_key, cameras, ttl)
+                if complete and site.get('id'):
+                    try:
+                        config.remember_detections(site['id'], cameras)
+                    except Exception:
+                        logger.exception("Could not store the detections for %s", host)
+            else:
+                cameras = []
+            result_map[i] = {
+                'id': site.get('id'),
+                'name': site_name,
+                'host': host,
+                'cameras': cameras,
+                'ok': ok,
+            }
+    logger.info("Fetched cameras from %d site(s) in %.1fs",
+                len(to_fetch), time.time() - t0)
 
 
 def clear_cache():
@@ -495,7 +533,7 @@ def _fetch_cameras_from_site_ex(host, api_key, site_name=None):
         if not pending:
             return cameras, complete
         workers = min(len(pending) * 2, MAX_PARALLEL_REQUESTS)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with Pool(workers, thread_name_prefix='protect-call') as pool:
             rtsps_futures = {
                 pool.submit(_get_rtsps_url, host, api_key, cid): (cid, name, sn)
                 for cid, name, sn, _ in pending

@@ -85,7 +85,11 @@ def prefetch(*keys):
     if not _cached():
         return None
     thread = threading.Thread(target=_load_all, args=(keys,), name="state-prefetch", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except RuntimeError as err:  # out of threads (#118): the read itself loads it
+        logger.warning("Couldn't prefetch app state: %s", err)
+        return None
     return thread
 
 
