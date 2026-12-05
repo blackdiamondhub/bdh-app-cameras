@@ -36,8 +36,10 @@ class BdlCamerasConfig(AppConfig):
     def ready(self):
         from . import events, popups, views
 
-        if events.should_start():
+        if events.is_server():
+            # Also with BDH_CAMERAS_EVENTS off (review of c50d394, item 4).
             remove_trial_files()
+        if events.should_start():
             events.start()
             popups.start()
             views.start_stream_keeper()

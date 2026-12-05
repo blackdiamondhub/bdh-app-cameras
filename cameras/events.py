@@ -505,6 +505,11 @@ def should_start(argv=None):
     """Start only in the server process (the app container, Daphne, or runserver's child)."""
     if os.environ.get("BDH_CAMERAS_EVENTS", "").lower() in ("0", "false", "off", "no"):
         return False
+    return is_server(argv)
+
+
+def is_server(argv=None):
+    """True in the server process, whether or not the events workers are on."""
     argv = sys.argv if argv is None else argv
     if argv and _is_runtime(argv[0]):
         return True

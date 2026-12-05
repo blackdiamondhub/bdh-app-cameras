@@ -37,7 +37,18 @@ class Pool:
         self.inline = 0  # calls run in the caller because no thread could start
 
     def submit(self, fn, /, *args, **kwargs):
-        future = Future()
+        """Queue ``fn``; with no thread at all, run it in the caller."""
+        future = self.try_submit(fn, *args, **kwargs)
+        if future is None:
+            self.inline += 1
+            future = Future()
+            _run(future, fn, args, kwargs)
+        return future
+
+    def try_submit(self, fn, /, *args, **kwargs):
+        """Queue ``fn`` and return its Future, or None (nothing queued) when
+        the pool has no thread and can't start one. The caller decides what
+        to do then, e.g. run it inline within its own deadline."""
         with self._lock:
             self._threads = [t for t in self._threads if t.is_alive()]
             if len(self._threads) < self.max_workers:
@@ -48,16 +59,11 @@ class Pool:
                     self._threads.append(thread)
                 except RuntimeError as err:  # out of threads
                     if not self._threads:
-                        self.inline += 1
-                        logger.warning("%s: no thread available (%s); running inline", self._name, err)
-                        thread = None
-            else:
-                thread = True
-            if thread is not None:
-                self._queue.put((future, fn, args, kwargs))
-                return future
-        _run(future, fn, args, kwargs)
-        return future
+                        logger.warning("%s: no thread available (%s)", self._name, err)
+                        return None
+            future = Future()
+            self._queue.put((future, fn, args, kwargs))
+            return future
 
     def map(self, fn, *iterables):
         futures = [self.submit(fn, *args) for args in zip(*iterables)]

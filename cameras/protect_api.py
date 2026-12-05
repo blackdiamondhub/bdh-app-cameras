@@ -15,7 +15,7 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import as_completed
+from concurrent.futures import Future, TimeoutError as FutureTimeout, as_completed, wait as futures_wait
 
 import requests
 import urllib3
@@ -44,10 +44,29 @@ RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_BACKOFF_S = 1.0
 
 
+RETRY_AFTER_MAX = 5.0  # longest back-off honoured from a Retry-After
+_deadline = threading.local()  # .at: monotonic deadline of an inline refresh
+
+
+def _left():
+    at = getattr(_deadline, 'at', None)
+    return None if at is None else max(0.0, at - time.monotonic())
+
+
 def _request(method, url, **kwargs):
-    """requests.<method> with retry/backoff on HTTP 429 (Too Many Requests)."""
+    """requests.<method> with retry/backoff on HTTP 429 (Too Many Requests).
+
+    The back-off is capped at RETRY_AFTER_MAX whatever Retry-After says, and
+    inside an inline refresh (no thread to spare) every call and back-off
+    fits its deadline.
+    """
     func = getattr(requests, method)
     for attempt in range(RATE_LIMIT_RETRIES + 1):
+        left = _left()
+        if left is not None:
+            if left <= 0:
+                raise requests.Timeout("Protect refresh deadline passed")
+            kwargs['timeout'] = min(kwargs.get('timeout') or left, left)
         resp = func(url, **kwargs)
         if resp.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
             return resp
@@ -55,6 +74,10 @@ def _request(method, url, **kwargs):
             delay = float(resp.headers.get('Retry-After'))
         except (TypeError, ValueError):
             delay = RATE_LIMIT_BACKOFF_S * (2 ** attempt)
+        delay = min(max(delay, 0.0), RETRY_AFTER_MAX)
+        left = _left()
+        if left is not None and delay >= left:
+            return resp
         logger.info("Protect rate-limited %s; retrying in %.1fs", url, delay)
         time.sleep(delay)
     return resp
@@ -83,6 +106,10 @@ def get_protect_cameras():
     if not sites:
         return []
 
+    # Bound to the refresh in progress now, before the cache scan.
+    with _flight_lock:
+        arrived = _flight
+
     # Separate cached vs uncached sites
     result_map = {}  # index -> site dict
     to_fetch = []    # (index, site) pairs needing API calls
@@ -104,84 +131,127 @@ def get_protect_cameras():
             logger.info("Camera cache MISS for %s", host)
             to_fetch.append((i, site))
 
-    # One refresh at a time (#118): every concurrent page load on a cold
-    # cache used to start its own pools (sites + 4 per site threads each),
-    # which ran the container out of threads. Later callers wait for the
-    # first and then read what it cached.
     if to_fetch:
-        global _refresh_gen, _refresh_failed
-        gen = _refresh_gen
-        with _refresh_lock:
-            # A refresh that finished while we waited answers for us, its
-            # failures too: they aren't cached, and retrying each in turn
-            # would hold every waiting page load for a timeout apiece.
-            failed = _refresh_failed if _refresh_gen != gen else set()
-            still = []
-            for i, site in to_fetch:
-                cached = django_cache.get(f'{CACHE_KEY_PREFIX}{site["host"]}')
-                if cached is not None or site['host'] in failed:
-                    result_map[i] = {
-                        'id': site.get('id'),
-                        'name': site.get('name', site['host']),
-                        'host': site['host'],
-                        'cameras': cached or [],
-                        'ok': cached is not None,
-                    }
-                else:
-                    still.append((i, site))
-            if still:
-                _fetch_sites(still, result_map)
-                _refresh_failed = {site['host'] for i, site in still if not result_map[i]['ok']}
-                _refresh_gen += 1
-
+        _await_refresh(arrived, sites, to_fetch, result_map)
     return [result_map[i] for i in sorted(result_map)]
 
 
-_refresh_lock = threading.Lock()
-_refresh_gen = 0
-_refresh_failed = set()
+# Protect refreshes (#118): one at a time, on fixed threads whatever the
+# number of NVRs or page loads: _REFRESHER runs it, _SITE_POOL lists the
+# NVRs, _CALL_POOL makes the per-camera calls (rtsps, PTZ, talkback). A
+# caller waits at most REFRESH_WAIT; the refresh carries on and caches.
+SITE_WORKERS = 2
+REFRESH_WAIT = 8.0
+_REFRESHER = Pool(1, thread_name_prefix='protect-refresh')
+_SITE_POOL = Pool(SITE_WORKERS, thread_name_prefix='protect-site')
+_CALL_POOL = Pool(MAX_PARALLEL_REQUESTS, thread_name_prefix='protect-call')
+_flight_lock = threading.Lock()
+_flight = None  # Future of the refresh in progress -> {host: (cameras, complete)}
 
 
-def _fetch_sites(to_fetch, result_map):
-    """Fetch the uncached sites ``to_fetch`` in parallel into ``result_map``."""
+def _await_refresh(arrived, sites, to_fetch, result_map):
+    """Fill ``result_map`` for ``to_fetch`` from the refresh this caller is bound to.
+
+    That's the one in progress when it arrived (``arrived``, read before its
+    cache scan) if it covers the sites this caller is missing, so a refresh
+    that fails while it waits answers for it (review of c50d394, item 3).
+    Otherwise it joins a running refresh that covers them, or waits out one
+    that doesn't and starts its own. It waits REFRESH_WAIT at most in all.
+    """
+    global _flight
+    deadline = time.monotonic() + REFRESH_WAIT
+    need = {site['host'] for _, site in to_fetch}
+    got, led = {}, set()  # host -> (cameras, complete); hosts this caller refreshed
+    flight = arrived if arrived is not None and need <= arrived.hosts else None
+    while need:
+        other = leader = None
+        if flight is None:
+            with _flight_lock:
+                if _flight is None:
+                    flight = _flight = Future()
+                    flight.hosts = frozenset(need)
+                    leader = True
+                elif need <= _flight.hosts:
+                    flight = _flight
+                else:
+                    other = _flight
+            if leader:
+                _start_refresh(flight, [site for _, site in to_fetch if site['host'] in need])
+        try:
+            fetched = (flight or other).result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeout:
+            logger.warning("Protect refresh still running after %.0fs; serving without it",
+                           REFRESH_WAIT)
+            break
+        if flight is not None:
+            for host in need & set(fetched):
+                got[host] = fetched[host]
+            if leader:
+                led |= set(fetched)
+            break
+        # The refresh we waited out was for other sites; what's cached now?
+        for host in list(need):
+            cameras = django_cache.get(f'{CACHE_KEY_PREFIX}{host}')
+            if cameras is not None:
+                got[host] = (cameras, False)
+                need.discard(host)
+    for i, site in to_fetch:
+        host = site['host']
+        cameras, complete = got.get(host) or (django_cache.get(f'{CACHE_KEY_PREFIX}{host}'), False)
+        ok = cameras is not None
+        if host in led and ok and complete and site.get('id'):
+            try:
+                config.remember_detections(site['id'], cameras)
+            except Exception:
+                logger.exception("Could not store the detections for %s", host)
+        result_map[i] = {
+            'id': site.get('id'),
+            'name': site.get('name', host),
+            'host': host,
+            'cameras': cameras or [],
+            'ok': ok,
+        }
+
+
+def _start_refresh(flight, sites):
+    if _REFRESHER.try_submit(_refresh, flight, sites) is None:
+        # No thread to spare: this caller refreshes, within its own wait.
+        _deadline.at = time.monotonic() + REFRESH_WAIT
+        try:
+            _refresh(flight, sites)
+        finally:
+            _deadline.at = None
+
+
+def _refresh(flight, sites):
+    """Fetch ``sites``, cache what came back and resolve ``flight``."""
+    global _flight
     t0 = time.time()
-    with Pool(len(to_fetch), thread_name_prefix='protect-site') as pool:
-        futures = {}
-        for i, site in to_fetch:
-            host = site['host']
-            api_key = site['api_key']
-            site_name = site.get('name', host)
-            f = pool.submit(
-                _fetch_cameras_from_site_ex, host, api_key, site_name,
-            )
-            futures[f] = (i, site)
-
-        for f in as_completed(futures):
-            i, site = futures[f]
-            host = site['host']
-            site_name = site.get('name', host)
-            cameras, complete = f.result()
-            ok = cameras is not None
-            if ok:
-                cache_key = f'{CACHE_KEY_PREFIX}{host}'
+    fetched = {}
+    try:
+        futures = {
+            _SITE_POOL.submit(_fetch_cameras_from_site_ex, site['host'], site['api_key'],
+                              site.get('name', site['host'])): site
+            for site in sites
+        }
+        done, _ = futures_wait(futures, timeout=_left())
+        for f in done:
+            host = futures[f]['host']
+            try:
+                cameras, complete = f.result()
+            except Exception:
+                logger.exception("Fetching cameras from %s failed", host)
+                cameras, complete = None, False
+            if cameras is not None:
                 ttl = CACHE_TTL if complete else INCOMPLETE_CACHE_TTL
-                django_cache.set(cache_key, cameras, ttl)
-                if complete and site.get('id'):
-                    try:
-                        config.remember_detections(site['id'], cameras)
-                    except Exception:
-                        logger.exception("Could not store the detections for %s", host)
-            else:
-                cameras = []
-            result_map[i] = {
-                'id': site.get('id'),
-                'name': site_name,
-                'host': host,
-                'cameras': cameras,
-                'ok': ok,
-            }
-    logger.info("Fetched cameras from %d site(s) in %.1fs",
-                len(to_fetch), time.time() - t0)
+                django_cache.set(f'{CACHE_KEY_PREFIX}{host}', cameras, ttl)
+            fetched[host] = (cameras, complete)
+        logger.info("Fetched cameras from %d site(s) in %.1fs", len(sites), time.time() - t0)
+    finally:
+        with _flight_lock:
+            if _flight is flight:
+                _flight = None
+        flight.set_result(fetched)
 
 
 def clear_cache():
@@ -532,64 +602,67 @@ def _fetch_cameras_from_site_ex(host, api_key, site_name=None):
         complete = True
         if not pending:
             return cameras, complete
-        workers = min(len(pending) * 2, MAX_PARALLEL_REQUESTS)
-        with Pool(workers, thread_name_prefix='protect-call') as pool:
-            rtsps_futures = {
-                pool.submit(_get_rtsps_url, host, api_key, cid): (cid, name, sn)
-                for cid, name, sn, _ in pending
-            }
-            ptz_futures = {
-                pool.submit(_is_ptz_camera, host, api_key, cid, ctype): cid
-                for cid, name, sn, ctype in pending
-            }
-            talk_futures = {
-                pool.submit(_get_talkback, host, api_key, cid): cid
-                for cid, _, _, _ in pending if audio[cid]['has_speaker']
-            }
+        # The shared, fixed call pool (#118), not one per site per refresh.
+        pool = _CALL_POOL
+        rtsps_futures = {
+            pool.submit(_get_rtsps_url, host, api_key, cid): (cid, name, sn)
+            for cid, name, sn, _ in pending
+        }
+        ptz_futures = {
+            pool.submit(_is_ptz_camera, host, api_key, cid, ctype): cid
+            for cid, name, sn, ctype in pending
+        }
+        talk_futures = {
+            pool.submit(_get_talkback, host, api_key, cid): cid
+            for cid, _, _, _ in pending if audio[cid]['has_speaker']
+        }
 
-            # Collect RTSPS results
-            types = {cid: ctype or '' for cid, _, _, ctype in pending}
-            rtsps_results = {}
-            for f in as_completed(rtsps_futures):
-                camera_id, name, stream_name = rtsps_futures[f]
-                rtsps_urls = f.result()
-                if rtsps_urls:
-                    rtsps_results[camera_id] = {
-                        'name': name,
-                        'camera_id': camera_id,
-                        'stream_name': stream_name,
-                        'rtsp_url': rtsps_urls.get('high', ''),
-                        'rtsp_url_low': rtsps_urls.get('low', ''),
-                        'is_ptz': False,
-                        'ptz_presets': 0,
-                        'is_doorbell': 'doorbell' in types.get(camera_id, '').lower(),
-                        'detections': detections[camera_id],
-                        **audio[camera_id],
-                        'talkback': None,
-                    }
-                else:
-                    complete = False
+        # Collect RTSPS results
+        types = {cid: ctype or '' for cid, _, _, ctype in pending}
+        rtsps_results = {}
+        for f in as_completed(rtsps_futures, timeout=_left()):
+            camera_id, name, stream_name = rtsps_futures[f]
+            rtsps_urls = f.result()
+            if rtsps_urls:
+                rtsps_results[camera_id] = {
+                    'name': name,
+                    'camera_id': camera_id,
+                    'stream_name': stream_name,
+                    'rtsp_url': rtsps_urls.get('high', ''),
+                    'rtsp_url_low': rtsps_urls.get('low', ''),
+                    'is_ptz': False,
+                    'ptz_presets': 0,
+                    'is_doorbell': 'doorbell' in types.get(camera_id, '').lower(),
+                    'detections': detections[camera_id],
+                    **audio[camera_id],
+                    'talkback': None,
+                }
+            else:
+                complete = False
 
-            # Collect PTZ results
-            for f in as_completed(ptz_futures):
-                camera_id = ptz_futures[f]
-                is_ptz = f.result()
-                if is_ptz is None:
-                    complete = False
-                if camera_id in rtsps_results and is_ptz:
-                    rtsps_results[camera_id]['is_ptz'] = True
-                    rtsps_results[camera_id]['ptz_presets'] = PTZ_DEFAULT_PRESETS
+        # Collect PTZ results
+        for f in as_completed(ptz_futures, timeout=_left()):
+            camera_id = ptz_futures[f]
+            is_ptz = f.result()
+            if is_ptz is None:
+                complete = False
+            if camera_id in rtsps_results and is_ptz:
+                rtsps_results[camera_id]['is_ptz'] = True
+                rtsps_results[camera_id]['ptz_presets'] = PTZ_DEFAULT_PRESETS
 
-            # A camera without talkback is still a camera; don't shorten the cache for it.
-            for f in as_completed(talk_futures):
-                camera_id = talk_futures[f]
-                if camera_id in rtsps_results:
-                    rtsps_results[camera_id]['talkback'] = f.result()
+        # A camera without talkback is still a camera; don't shorten the cache for it.
+        for f in as_completed(talk_futures, timeout=_left()):
+            camera_id = talk_futures[f]
+            if camera_id in rtsps_results:
+                rtsps_results[camera_id]['talkback'] = f.result()
 
-            cameras = list(rtsps_results.values())
+        cameras = list(rtsps_results.values())
 
         cameras.sort(key=lambda c: c['name'])
         return cameras, complete
     except requests.RequestException as e:
         logger.error("Failed to fetch cameras from UniFi Protect: %s", e)
+        return None, False
+    except FutureTimeout:
+        logger.warning("Protect calls to %s didn't finish before the refresh deadline", host)
         return None, False

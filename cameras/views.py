@@ -7,6 +7,7 @@ import time
 import urllib.request
 import urllib.error
 import urllib.parse
+from concurrent.futures import Future, wait as futures_wait
 from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import wraps
 
@@ -80,7 +81,7 @@ def _register_streams_with_go2rtc(go2rtc_url, cameras):
     go2rtc restarts (it has no config file, so a restart forgets them).
     """
     wanted = _remember_streams(go2rtc_url, cameras)
-    _sync_streams(go2rtc_url, wanted)
+    _sync_streams(go2rtc_url, wanted, wait=PAGE_STREAM_WAIT)
 
 
 def _remember_streams(go2rtc_url, cameras):
@@ -147,15 +148,20 @@ _keeper_started = False
 KEEPER_INTERVAL = 10
 
 
-def _sync_streams(go2rtc_url, wanted, require_listing=False):
+def _sync_streams(go2rtc_url, wanted, require_listing=False, wait=None):
     """PUT every wanted stream that go2rtc is missing or has a stale source for.
 
-    Returns the number of streams registered, or None when go2rtc couldn't be
-    listed and ``require_listing`` is set.
+    ``wait`` caps how long the caller spends on it, listing included (a page
+    load renders without a stream rather than hang on a slow companion);
+    None (the keeper) waits for every PUT.
+
+    Returns the number of streams to register, or None when go2rtc couldn't
+    be listed and ``require_listing`` is set.
     """
+    deadline = None if wait is None else time.monotonic() + wait
     try:
         req = urllib.request.Request(f'{go2rtc_url}/api/streams')
-        with urllib.request.urlopen(req, timeout=5) as response:
+        with urllib.request.urlopen(req, timeout=_timeout(deadline)) as response:
             listing = json.loads(response.read())
         existing, busy = _stream_sources(listing), _busy_streams(listing)
     except (urllib.error.URLError, json.JSONDecodeError, OSError):
@@ -171,8 +177,70 @@ def _sync_streams(go2rtc_url, wanted, require_listing=False):
         or (name not in busy and not {_strip_fragment(s) for s in _as_sources(srcs)} <= existing[name])
     ]
     if to_register:
-        _PUT_POOL.map(lambda args: _put_stream(go2rtc_url, *args), to_register)
+        _register(go2rtc_url, to_register, deadline)
     return len(to_register)
+
+
+PAGE_STREAM_WAIT = 3.0  # s a page load or pop-up waits on go2rtc (the proxy gives up at 30)
+PUT_TIMEOUT = 5
+
+
+def _remaining(deadline):
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def _timeout(deadline, cap=PUT_TIMEOUT):
+    left = _remaining(deadline)
+    return cap if left is None else max(0.05, min(cap, left))
+
+
+def _register(go2rtc_url, items, deadline):
+    """PUT ``items`` [(name, sources)], one PUT per stream however many
+    page loads want it at once, and wait for them until ``deadline``."""
+    futures, mine = [], []
+    with _put_lock:
+        for name, srcs in items:
+            key = (go2rtc_url, name, _as_sources(srcs))
+            future = _put_inflight.get(key)
+            if future is None:
+                future = _put_inflight[key] = Future()
+                mine.append((key, name, srcs, future))
+            futures.append(future)
+    inline = [item for item in mine
+              if _PUT_POOL.try_submit(_put_job, go2rtc_url, *item) is None]
+    for key, name, srcs, future in inline:
+        # No thread to spare: this request does the PUTs itself, within its
+        # deadline; what it can't reach the keeper or the next load retries.
+        left = _remaining(deadline)
+        if left is not None and left <= 0.05:
+            _put_done(key, future)
+            continue
+        _put_job(go2rtc_url, key, name, srcs, future, timeout=_timeout(deadline))
+    futures_wait(futures, timeout=_remaining(deadline))
+
+
+def _put_job(go2rtc_url, key, name, srcs, future, timeout=None):
+    try:
+        if timeout is None:
+            _put_stream(go2rtc_url, name, srcs)
+        else:
+            _put_stream(go2rtc_url, name, srcs, timeout=timeout)
+    except Exception:
+        logger.exception("Registering stream %s failed", name)
+    finally:
+        _put_done(key, future)
+
+
+def _put_done(key, future):
+    with _put_lock:
+        if _put_inflight.get(key) is future:
+            del _put_inflight[key]
+    if not future.done():
+        future.set_result(None)
+
+
+_put_lock = threading.Lock()
+_put_inflight = {}  # (go2rtc url, name, sources) -> Future of its one PUT
 
 
 # One shared pool for every page load and the keeper: a burst of page loads
@@ -248,7 +316,7 @@ def _as_sources(srcs):
     return (srcs,) if isinstance(srcs, str) else tuple(srcs)
 
 
-def _put_stream(go2rtc_url, name, srcs):
+def _put_stream(go2rtc_url, name, srcs, timeout=PUT_TIMEOUT):
     """Register a single stream (with one or more sources) with go2rtc."""
     try:
         query = '&'.join(
@@ -256,7 +324,7 @@ def _put_stream(go2rtc_url, name, srcs):
         )
         url = f"{go2rtc_url}/api/streams?name={name}&{query}"
         req = urllib.request.Request(url, method='PUT', data=b'')
-        with urllib.request.urlopen(req, timeout=5):
+        with urllib.request.urlopen(req, timeout=timeout):
             pass
     except urllib.error.HTTPError as e:
         # go2rtc creates the stream in memory, then fails to persist it
