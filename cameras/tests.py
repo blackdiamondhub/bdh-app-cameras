@@ -6785,6 +6785,22 @@ class ThreadBurstTests(TransactionTestCase):
         self.assertEqual(bad, [], f"requests that weren't 200/204: {bad[:5]}")
         self.assertGreater(budget.refused, 0)  # the app did try, and coped
 
+    def test_no_thread_to_spare_cached_cameras_still_open(self):
+        # The accepted 404 is only for a camera that isn't cached: once the
+        # cameras are listed, every pop-up, page and still answers 200/204
+        # even with no thread to spare (review of 2407c63).
+        from cameras.pool import Pool
+        from cameras.protect_api import get_protect_cameras
+        self.assertTrue(all(s["ok"] for s in get_protect_cameras()))  # listed, on the normal pools
+        for name, size in (("views._PUT_POOL", 4), ("protect_api._REFRESHER", 1),
+                           ("protect_api._SITE_POOL", 2), ("protect_api._CALL_POOL", 4)):
+            p = patch(f"cameras.{name}", Pool(size, thread_name_prefix="fresh"), create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        budget, bad, served = self._burst(0)
+        self.assertEqual(served, 2 * self.REQUESTS)
+        self.assertEqual(bad, [], f"requests that weren't 200/204: {bad[:5]}")
+
 
 class PoolTests(SimpleTestCase):
     """The shared pool's bounds and its no-thread fallback (#118)."""
@@ -7072,6 +7088,44 @@ class ProtectDeadlineAndPublishTests(SimpleTestCase):
         self.assertEqual(fetched_on, [])
         self.assertEqual([s["ok"] for s in sites], [False, True])
         self.assertIsNone(self.protect_api._flight)
+
+    def test_a_cache_hit_doesnt_wait_for_a_publish(self):
+        # Review of 2407c63, item 1: a refresh publishes its detections over
+        # the broker. A request whose cameras are cached answers within its
+        # budget however long that takes.
+        import threading
+        from django.core.cache import cache
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        in_broker, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def remember(nvr_id, cameras):
+            in_broker.set()
+            go.wait(10)
+
+        self.remember.side_effect = remember
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex",
+                    side_effect=lambda host, k, n: (self._cams(host), True))
+        self._patch("cameras.protect_api.REFRESH_WAIT", 0.15)
+        first = threading.Thread(target=get_protect_cameras, name="caller-first")
+        first.start()
+        self.assertTrue(in_broker.wait(5), "the refresh never published")
+        for host in ("10.9.0.1", "10.9.0.2"):  # the cache is written before the detections
+            self.assertIsNotNone(cache.get(f"{CACHE_KEY_PREFIX}{host}"))
+        out, done = {}, threading.Event()
+
+        def hit():
+            out["sites"] = get_protect_cameras()
+            done.set()
+
+        reader = threading.Thread(target=hit, name="caller-hit")
+        reader.start()
+        answered = done.wait(5)  # the publish stays paused until after this
+        go.set()
+        reader.join(5)
+        first.join(5)
+        self.assertTrue(answered, "a cache hit waited for the refresh's broker write")
+        self.assertEqual([s["ok"] for s in out["sites"]], [True, True])
 
     def test_an_nvr_list_read_before_a_change_doesnt_refill_the_cache(self):
         # Review of 3a3e809, item 3: a caller reads the NVR list, pauses

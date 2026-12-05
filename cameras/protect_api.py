@@ -138,20 +138,27 @@ _flight_lock = threading.Lock()
 _flight = None   # Future of the refresh in progress -> {host: (cameras, complete)}
 _started = 0     # refreshes started so far; each Future's .seq is its number
 _recent = deque(maxlen=16)  # the latest refreshes' Futures, finished or not
+# Taken only by the refresh's publish and by clear_cache() (NVR settings
+# saves), never by a request that reads the cameras.
 _publish_lock = threading.Lock()
 _generation = 0  # bumped by clear_cache(); a refresh publishes only in its own
 
 
 def _snapshot():
-    """The NVR list and the cache generation it belongs to, read together.
+    """The NVR list and the cache generation it belongs to.
 
-    Under the lock clear_cache() bumps the generation in, so a list read
-    before an NVR change is never paired with the generation after it, and
-    a refresh of the old list can't publish into the new cache (review of
-    3a3e809, item 3).
+    The generation is read first, then the list. Every NVR change runs
+    config.forget_sites() and then clear_cache(), so a list from before a
+    change was read before that change's generation bump, and the caller
+    holds the old generation: its refresh neither starts nor publishes
+    (review of 3a3e809, item 3).
+
+    No lock: a request reading the cameras never waits on a refresh's
+    publish, which saves detections over the broker (review of 2407c63,
+    item 1).
     """
-    with _publish_lock:
-        return config.protect_sites(), _generation
+    gen = _generation
+    return config.protect_sites(), gen
 
 
 def _await_refresh(gen, arrived, deadline, to_fetch, result_map):
