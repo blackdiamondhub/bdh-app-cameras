@@ -1,12 +1,12 @@
 import json
 import threading
 import unittest
-from contextlib import contextmanager
 import urllib.request
 import urllib.parse
-from django.test import SimpleTestCase, TestCase, Client, override_settings, tag
-from django.contrib.staticfiles.testing import StaticLiveServerTestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, Client, override_settings, tag
 from django.test.testcases import LiveServerThread
+from django.core.servers.basehttp import ThreadedWSGIServer
+from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.contrib.auth.models import User
 from django.utils.functional import classproperty
 from unittest.mock import ANY, AsyncMock, patch, MagicMock, call
@@ -51,14 +51,43 @@ _real_protect_sites = _config_mod.protect_sites
 _sites_patch = patch.object(_config_mod, "protect_sites", _sites_from_test_settings)
 
 
+def _no_real_nvr(real):
+    """``requests.<method>`` that refuses any host but this machine.
+
+    A test that forgets to mock Protect used to reach for a real address
+    (10.0.0.5) and wait out a 15 s connect timeout in a background refresh,
+    holding the shared refresh for the tests after it (#118 review of
+    c50d394). Tests patch requests.get/post themselves; this is what's
+    underneath when they don't.
+    """
+    import urllib.parse
+    import requests
+
+    def call(url, *args, **kwargs):
+        if urllib.parse.urlsplit(str(url)).hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise requests.ConnectionError(f"tests don't reach a real host: {url}")
+        return real(url, *args, **kwargs)
+    return call
+
+
+import requests as _requests  # noqa: E402
+
+_network_patches = [patch.object(_requests, name, _no_real_nvr(getattr(_requests, name)))
+                    for name in ("get", "post", "put", "patch", "delete")]
+
+
 def setUpModule():
     # The real sites come from app state and the vault (see NvrSettingsTests);
     # the rest of this file configures sites with ``protect_settings``.
     _sites_patch.start()
+    for p in _network_patches:
+        p.start()
 
 
 def tearDownModule():
     _sites_patch.stop()
+    for p in _network_patches:
+        p.stop()
 
 
 # --- Protect API helper tests ---
@@ -535,7 +564,7 @@ class CameraFeedViewWithProtectTests(TestCase):
 
         self.client.get("/cameras/")
 
-        mock_register.assert_called_once_with('http://localhost:1984', cameras)
+        mock_register.assert_called_once_with('http://localhost:1984', cameras, ANY)
 
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
@@ -1658,7 +1687,7 @@ class TalkPrepareViewTests(TestCase):
         self.assertEqual(redeem_talk(body['stream']), 'front_door_talk')
         source = 'talkback:rtp://192.168.1.135:7004?codec=opus&rate=24000'
         self.assertEqual(self.wanted['http://h:11900']['front_door_talk'], source)
-        self._sync_streams.assert_called_once_with('http://h:11900', {'front_door_talk': source})
+        self._sync_streams.assert_called_once_with('http://h:11900', {'front_door_talk': source}, ANY)
 
     @patch('cameras.views.refresh_talkback', return_value=None)
     def test_unavailable_is_404(self, mock_refresh):
@@ -2100,9 +2129,10 @@ class MultiSiteTabTests(TestCase):
 
         self.client.get("/cameras/")
 
-        self.assertEqual(mock_register.call_count, 2)
-        mock_register.assert_any_call('http://localhost:1984', cams1)
-        mock_register.assert_any_call('http://localhost:1984', cams2)
+        # Once for the whole grid, on one go2rtc budget (review of 8fd068a).
+        from cameras.deadline import Deadline
+        mock_register.assert_called_once_with('http://localhost:1984', cams1 + cams2, ANY)
+        self.assertIsInstance(mock_register.call_args.args[2], Deadline)
 
 
 # --- Selenium smoke tests ---
@@ -2249,56 +2279,64 @@ class WebsocketFront:
             await conn.close()
 
 
-_serial = threading.local()
-_SERIAL_LOCK = threading.Lock()
+_LIVE_DB = threading.RLock()
 
 
-def _serial_app(app):
-    """``app``, one request at a time.
+class _OneAtATime:
+    """A WSGI app that runs one request at a time, body and close included.
 
-    The live server's request threads share the in-memory SQLite connection,
-    and Django's transaction state on it isn't thread-safe: a hub heartbeat's
-    savepoint failing ("SQL statements in progress") while a poster request
-    read the session left it broken for every later test (#118 b20).
+    With SQLite in memory, the live server hands every request thread the
+    same database connection. Two requests using it at once break its
+    state ("IndexError: pop from empty list" in atomic(), a session read
+    that comes back short), and a session that fails to load is taken as
+    gone: the response deletes the session cookie, and the page's next
+    POST fails its CSRF check (the talk and unlock flakes). The hub's
+    display heartbeat and load reports made overlapping requests common.
     """
-    def serial(environ, start_response):
-        with _SERIAL_LOCK:
-            _serial.held = True
+
+    def __init__(self, app):
+        self.app = app
+
+    def __call__(self, environ, start_response):
+        with _LIVE_DB:
+            result = self.app(environ, start_response)
             try:
-                return app(environ, start_response)
+                body = b"".join(result)
             finally:
-                _serial.held = False
-    return serial
+                if hasattr(result, "close"):
+                    result.close()  # request_finished uses the connection too
+        return [body]
 
 
-@contextmanager
-def _serial_released():
-    """Let other requests run while this one waits (a slow fake, say)."""
-    if not getattr(_serial, 'held', False):
-        yield
-        return
-    _SERIAL_LOCK.release()
-    try:
-        yield
-    finally:
-        _SERIAL_LOCK.acquire()
+class _OneAtATimeServer(ThreadedWSGIServer):
+    def set_app(self, application):
+        super().set_app(_OneAtATime(application))
 
 
-class _SerialLiveServerThread(LiveServerThread):
-    def _create_server(self, connections_override=None):
-        server = super()._create_server(connections_override=connections_override)
-        set_app = server.set_app
-        server.set_app = lambda app: set_app(_serial_app(app))
-        return server
+class _OneAtATimeServerThread(LiveServerThread):
+    server_class = _OneAtATimeServer
 
 
 class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
-    """The live server, with the app's websockets (see :class:`WebsocketFront`)."""
+    """The live server, with the app's websockets (see :class:`WebsocketFront`).
 
-    server_thread_class = _SerialLiveServerThread
+    Requests and the websockets' database calls take turns on the shared
+    in-memory connection (see :class:`_OneAtATime`).
+    """
+    server_thread_class = _OneAtATimeServerThread
 
     @classmethod
     def setUpClass(cls):
+        from asgiref.sync import SyncToAsync
+        from channels.db import DatabaseSyncToAsync
+
+        for kind in (SyncToAsync, DatabaseSyncToAsync):
+            def one_at_a_time(self, *args, _real=kind.thread_handler, **kwargs):
+                with _LIVE_DB:
+                    return _real(self, *args, **kwargs)
+            patcher = patch.object(kind, "thread_handler", one_at_a_time)
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
         super().setUpClass()
         cls.ws_front = WebsocketFront(cls.server_thread.port, cls.server_thread.connections_override)
         cls.addClassCleanup(cls.ws_front.stop)
@@ -2306,6 +2344,50 @@ class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
     @classproperty
     def live_server_url(cls):
         return f"http://{cls.host}:{cls.ws_front.port}"
+
+
+@override_settings(**protect_settings([]))
+class LiveServerOverlapTests(WebsocketLiveServerTestCase):
+    """The class of the talk and unlock flakes: pages whose requests overlap
+    (the hub's display heartbeat and load reports, the page's own diag
+    beacons) must keep their session, so their next POST passes CSRF."""
+
+    def test_overlapping_page_loads_keep_their_session(self):
+        import re
+        import requests
+        from concurrent.futures import ThreadPoolExecutor
+
+        cams = [{'name': 'Test Site', 'host': '192.168.10.1', 'cameras': [
+            {'name': 'Test Cam', 'stream_name': 'test_cam', 'rtsp_url': 'rtsps://x',
+             'rtsp_url_low': '', 'camera_id': 'cam1', 'is_ptz': False, 'ptz_presets': 0}]}]
+        for p in (patch('cameras.views.get_protect_cameras', return_value=cams),
+                  patch('cameras.views._register_streams_with_go2rtc'),
+                  patch('cameras.views._cached_poster', return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+        url = self.live_server_url
+        body = json.dumps({'maxStreams': 1, 'events': []})
+
+        def visit(_):
+            out = []
+            with requests.Session() as s:
+                page = s.get(f'{url}/cameras/', timeout=30)
+                out.append(('page', page.status_code))
+                token = re.search(r"'X-CSRFToken': '([^']+)'", page.text)
+                if not token:
+                    return out + [('no token', None)]
+                for _ in range(3):
+                    r = s.post(f'{url}/cameras/diag/events/', data=body, timeout=30,
+                               headers={'Content-Type': 'application/json',
+                                        'X-CSRFToken': token[1]})
+                    out.append(('post', r.status_code))
+            return out
+
+        with self.assertLogs('cameras.views', 'WARNING'):
+            with ThreadPoolExecutor(16) as pool:
+                results = list(pool.map(visit, range(32)))
+        bad = [r for r in results if r != [('page', 200)] + [('post', 204)] * 3]
+        self.assertEqual(bad, [], f'{len(bad)} of {len(results)} visits failed')
 
 
 @tag('selenium')
@@ -3258,727 +3340,6 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertEqual(states, ['state:live:LIVE'], log['events'])
         self.assertEqual(self._batch(log, 'state:'), self._batch(log, 'frame:cam-low'))
 
-    # ---- Cameras page posters (#118) -------------------------------------
-    # Logs, for door1's tile from the first parse: the poster's src (by
-    # data-kind) and fade, poster-off on the card, each player's first frame
-    # (with its transport), the card's state, and every request for a still.
-    PAGE_WATCH = """
-        window.__tile = {events: []};
-        let batch = 0;
-        const log = (what, extra) => __tile.events.push([what, batch, extra || null]);
-        const card = () => document.querySelector('.cam-card[data-camera-id="door1"]');
-        document.addEventListener('DOMContentLoaded', () => {
-            const img = card() && card().querySelector('.cam-poster');
-            __tile.atLoad = img ? (img.getAttribute('src') ? img.dataset.kind : 'empty') : null;
-        });
-        new MutationObserver(list => {
-            batch += 1;
-            const c = card();
-            if (!c) return;
-            for (const m of list) {
-                const t = m.target;
-                if (!c.contains(t)) continue;
-                if (t === c && m.attributeName === 'class') {
-                    const was = (m.oldValue || '').split(' ').includes('poster-off');
-                    const now = c.classList.contains('poster-off');
-                    if (was !== now) log(now ? 'off' : 'on');
-                } else if (t === c && m.attributeName === 'data-state') {
-                    log('state:' + c.dataset.state);
-                } else if (t.matches('img.cam-poster') && m.attributeName === 'src') {
-                    log('src:' + (t.dataset.kind || ''), t.getAttribute('src').slice(0, 5));
-                } else if (t.matches('img.cam-poster') && m.attributeName === 'class') {
-                    if (t.classList.contains('in') && !(m.oldValue || '').includes(' in')) log('fade-in');
-                } else if (t.matches('video-stream') && m.attributeName === 'class' &&
-                           t.classList.contains('has-frame') &&
-                           !(m.oldValue || '').split(' ').includes('has-frame')) {
-                    log('frame', t.pc ? 'webrtc' : (t.mode || ''));
-                }
-                for (const n of m.addedNodes || [])
-                    if (n.matches?.('img.cam-poster') && document.readyState !== 'loading') log('img-added');
-            }
-        }).observe(document, {subtree: true, childList: true, attributes: true,
-                              attributeFilter: ['class', 'data-state', 'src'], attributeOldValue: true});
-        // Media events don't bubble; catch them on the way down.
-        document.addEventListener('emptied', e => {
-            if (card() && card().contains(e.target)) log('emptied', e.target.closest('video-stream')?.className || '');
-        }, true);
-        __tile.stills = () => performance.getEntriesByType('resource')
-            .map(e => e.name).filter(n => n.includes('/snapshot/'));
-    """
-
-    def _page_open(self, no_rvfc=False, no_mse=False, prime=True, admin=True, before='', query='', **cam_extra):
-        """The Cameras page with door1 (on test_cam) and PAGE_WATCH logging it."""
-        self._patch_talk_cams(bridge=False, **cam_extra)
-        frames_mod.clear()
-        self.addCleanup(frames_mod.clear)
-        if prime:
-            frames_mod._live[('door1', 640)] = [time.monotonic(), _checker_jpeg(), 0, time.time()]
-        for p in (patch('cameras.policy.is_admin', return_value=admin),
-                  patch('cameras.frames._ensure_warmer'),
-                  patch('cameras.views._fetch_live', return_value=_checker_jpeg())):
-            p.start()
-            self.addCleanup(p.stop)
-        source = before + self.PAGE_WATCH
-        if no_rvfc:
-            source = 'delete HTMLVideoElement.prototype.requestVideoFrameCallback;\n' + source
-        if no_mse:  # WebRTC only: the handoff can't come from the MSE fallback
-            source = 'delete window.MediaSource; delete window.ManagedMediaSource;\n' + source
-        # One page script at a time: a second copy's top-level consts would
-        # throw on redeclaration, taking its `before` (a clock shift) with it.
-        if getattr(self, '_page_script', None):
-            self._drop_page_script(self._page_script)
-        script = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': source})
-        self._page_script = script
-        self.addCleanup(self._drop_page_script, script)
-        self.driver.get(f'{self.live_server_url}/cameras/{query}')
-        # Last in, first out: leave the page before the patches go, so no
-        # late request (the idle prefetch of other tabs' blurs) reaches the
-        # live server while the test database is being flushed.
-        self.addCleanup(self._quiesce)
-
-    def _drop_page_script(self, script):
-        if getattr(self, '_page_script', None) == script:
-            self.driver.execute_cdp_cmd('Page.removeScriptToEvaluateOnNewDocument', script)
-            self._page_script = None
-
-    def _quiesce(self):
-        self.driver.get('about:blank')
-        self._reset_browser()  # the site tab cookie (setUp does it too)
-        time.sleep(0.5)
-
-    def _tile_events(self, *kinds):
-        return [e for e in self.driver.execute_script("return __tile.events")
-                if not kinds or e[0].split(':')[0] in kinds]
-
-    def _until(self, js, timeout=30, msg=None):
-        from selenium.webdriver.support.ui import WebDriverWait
-        WebDriverWait(self.driver, timeout).until(lambda d: d.execute_script(js), msg or js)
-
-    FRAMES = "return __tile.events.filter(e => e[0] === 'frame').length"
-
-    def _reconnect(self):
-        """Kill door1's stream under its player; the watchdog restarts it."""
-        # Freeze the decoded-frame count (a stall, with no 'emptied'): the
-        # watchdog restarts the player, and the restart captures what was on
-        # screen. Unfrozen once it has, so the new stream counts again.
-        self.driver.execute_script("""
-            const v = document.querySelector('.cam-card[data-camera-id="door1"] video-stream').video;
-            const q = v.getVideoPlaybackQuality();
-            v.getVideoPlaybackQuality = () => q;
-            window.__frozen = v;""")
-        self._until("return __tile.events.some(e => e[0] === 'state:reconnecting')", 40)
-        self.driver.execute_script("delete window.__frozen.getVideoPlaybackQuality")
-        self._until("return __tile.events.some(e => e[0] === 'src:capture')", 10)
-        self._until(f"{self.FRAMES[:-len('.length')]}.length >= 2", 40)
-
-    def _assert_page_handoff(self, at_load):
-        log = self.driver.execute_script("return __tile")
-        ev = log['events']
-        self.assertEqual(log['atLoad'], at_load)
-        first = next(e for e in ev if e[0] == 'frame')
-        off = next(e for e in ev if e[0] == 'off')
-        self.assertEqual(off[1], first[1], f'poster goes in the same task the video shows: {ev}')
-        self.assertNotIn('on', [e[0] for e in ev if e[1] <= first[1]])
-        self.assertTrue(self.driver.execute_script(
-            "const c = document.querySelector('.cam-card[data-camera-id=\"door1\"]');"
-            "const i = c.querySelector('.cam-poster');"
-            "return c.classList.contains('poster-off') && (!i || getComputedStyle(i).display === 'none')"))
-        return ev
-
-    def _assert_reconnect_capture(self, ev):
-        """The reconnect shows a blur of the last frame shown, then goes
-        with the new player's frame; never the page-load poster again."""
-        frames = [e for e in ev if e[0] == 'frame']
-        on = next(e for e in ev if e[0] == 'on' and e[1] > frames[0][1])
-        caps = [e for e in ev if e[0] == 'src:capture']
-        self.assertTrue(caps, ev)
-        self.assertEqual(caps[0][2], 'data:')
-        self.assertTrue(all(e[1] > frames[0][1] for e in ev if e[0].startswith('src:') and e[0] != 'src:inline'))
-        self.assertNotIn('src:fallback', [e[0] for e in ev])
-        back = next(e for e in ev if e[0] == 'off' and e[1] > on[1])
-        self.assertEqual(back[1], frames[1][1], ev)
-        w = self.driver.execute_script(
-            "return document.querySelector('.cam-card[data-camera-id=\"door1\"] .cam-poster').naturalWidth")
-        self.assertEqual(w, 32)
-
-    def test_page_poster_hands_off_and_reconnects_on_a_blur(self):
-        self._page_open()
-        self._until(self.FRAMES + " >= 1", 20)
-        ev = self._assert_page_handoff('inline')
-        self._reconnect()
-        self._assert_reconnect_capture(self._tile_events())
-        self.assertEqual(self.driver.execute_script("return __tile.stills()"), [])
-
-    def test_page_poster_handoff_without_frame_callbacks(self):
-        self._page_open(no_rvfc=True)
-        self._until(self.FRAMES + " >= 1", 20)
-        self._assert_page_handoff('inline')
-        self._reconnect()
-        self._assert_reconnect_capture(self._tile_events())
-
-    def test_page_poster_hands_off_to_webrtc(self):
-        self._needs_webrtc_h264()
-        self._page_open(no_mse=True)
-        self._until(self.FRAMES + " >= 1", 20)
-        ev = self._assert_page_handoff('inline')
-        self.assertEqual(next(e for e in ev if e[0] == 'frame')[2], 'webrtc', ev)
-
-    def test_guest_reconnect_blur_makes_no_request(self):
-        """Guests without events get no poster from the server, but a
-        reconnect still shows the blur of what they were watching, made in
-        the browser (lead's ruling on #118)."""
-        self._page_open(admin=False)
-        self._until(self.FRAMES + " >= 1", 20)
-        self.assertIsNone(self.driver.execute_script("return __tile.atLoad"))
-        self._reconnect()
-        ev = self._tile_events()
-        self.assertIn('img-added', [e[0] for e in ev])
-        self._assert_reconnect_capture(ev)
-        self.assertEqual(self.driver.execute_script("return __tile.stills()"), [])
-
-    def test_cold_fallback_fades_in(self):
-        """Not cached: the ?live=blur fallback loads after the page and fades in."""
-        self._page_open(prime=False, stream_name='p118_absent')  # never goes live
-        self._until("return __tile.events.some(e => e[0] === 'fade-in')", 15)
-        ev = self._tile_events()
-        self.assertEqual(self.driver.execute_script("return __tile.atLoad"), 'empty')
-        src = next(e for e in ev if e[0] == 'src:fallback')
-        fade = next(e for e in ev if e[0] == 'fade-in')
-        self.assertEqual(src[2], 'blob:')
-        self.assertGreater(fade[1], src[1], 'committed at opacity 0, then faded')
-        self._until("return getComputedStyle(document.querySelector("
-                    "'.cam-card[data-camera-id=\"door1\"] .cam-poster')).opacity === '1'", 5)
-        self.assertEqual(self.driver.execute_script("return __tile.stills()"),
-                         [f'{self.live_server_url}/cameras/snapshot/door1/?live=blur'])
-        self.assertEqual(self.driver.execute_script(
-            "return document.querySelector('.cam-card[data-camera-id=\"door1\"] .cam-poster').naturalWidth"), 32)
-
-    def test_late_fallback_never_shows_after_live_video(self):
-        real = frames_mod.live_derive
-
-        def slow(*a, **kw):
-            with _serial_released():
-                time.sleep(12)  # well after the first frame (WebRTC gives up at 6 s here)
-            return real(*a, **kw)
-        p = patch('cameras.frames.live_derive', side_effect=slow)
-        p.start()
-        self.addCleanup(p.stop)
-        self._page_open(prime=False)
-        self._until(self.FRAMES + " >= 1", 20)
-        self._until("return __tile.stills().length === 1", 25)  # answered
-        time.sleep(1)
-        ev = self._tile_events()
-        self.assertFalse([e for e in ev if e[0].startswith('src:') or e[0] in ('on', 'fade-in')], ev)
-
-    def test_tab_return_is_grey_connecting_on_a_blur(self):
-        """Back on a tab: the tile says CONNECTING (grey dot) over a blur of
-        the frame it last showed, until its stream is back."""
-        from selenium.webdriver.common.by import By
-        self._page_open()
-        cams = self._patched_sites()
-        self._until(self.FRAMES + " >= 1", 30)
-        self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="1"]').click()
-        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"] .cam-poster')"
-                    ".dataset.kind === 'capture'", 5)
-        state = """const c = document.querySelector('.cam-card[data-camera-id="door1"]');
-            return [c.dataset.state, getComputedStyle(c.querySelector('.cam-status'), '::before').backgroundColor,
-                    c.classList.contains('poster-off'), c.querySelector('.cam-poster').naturalWidth];"""
-        # Click and read in one script: streams restart on the next tick, and
-        # on a fast rig (CI's WebRTC) the tile can be live again before a
-        # second round trip.
-        back = self.driver.execute_script(
-            "document.querySelector('.site-tab[data-site=\"0\"]').click();\n" + state)
-        self.assertEqual(back, ['connecting', 'rgb(138, 151, 168)', False, 32])
-        self._until(self.FRAMES + " >= 2", 20)
-        # The badge follows 'playing'/'timeupdate', which can land just after
-        # the frame callback. Check that it WENT live after the return, not
-        # that it still is: a transport stall right after the first frame
-        # ('waiting', seen with builder.mi's WebRTC) rightly says CONNECTING again.
-        self._until("const ev = __tile.events;"
-                    "const i = ev.map(e => e[0]).lastIndexOf('src:capture');"
-                    "return i >= 0 && ev.slice(i).some(e => e[0] === 'state:live');", 5)
-        self.assertTrue(self.driver.execute_script(state)[2])
-        self.assertEqual(cams, 2)
-
-    def test_a_stopped_player_ignores_queued_media_events(self):
-        """PR #122 review 3, item 1: after stopStream (tab left), a queued
-        'playing'/'timeupdate' and frame callbacks from the old source never
-        mark a frame, hand off the poster or say LIVE."""
-        from selenium.webdriver.common.by import By
-        self._page_open()
-        self._patched_sites()
-        self._until(self.FRAMES + " >= 1", 30)
-        self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="1"]').click()
-        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"] .cam-poster')"
-                    ".dataset.kind === 'capture'", 5)
-        got = self.driver.execute_async_script("""
-            const done = arguments[arguments.length - 1];
-            const card = document.querySelector('.cam-card[data-camera-id="door1"]');
-            const el = card.querySelector('video-stream');
-            const v = el.video;
-            // The dead source still "presents" frames, and has a size.
-            v.requestVideoFrameCallback = cb => setTimeout(() => cb(performance.now(), {}), 0);
-            Object.defineProperty(v, 'videoWidth', { get: () => 640, configurable: true });
-            const before = [!!el.dataset.active, card.dataset.state];
-            v.dispatchEvent(new Event('playing'));
-            v.dispatchEvent(new Event('timeupdate'));
-            setTimeout(() => done({
-                before, hasFrame: el.classList.contains('has-frame'), state: card.dataset.state,
-                posterOff: card.classList.contains('poster-off'),
-                displayed: window.__camTile(card).displayed.size,
-            }), 300);""")
-        self.assertEqual(got['before'], [False, 'connecting'])
-        self.assertEqual((got['hasFrame'], got['state'], got['posterOff'], got['displayed']),
-                         (False, 'connecting', False, 0))
-
-    def _poster_pixels(self):
-        """Mean and spread of door1's poster pixels (a black or empty one is ~0, ~0)."""
-        return self.driver.execute_script("""
-            const img = document.querySelector('.cam-card[data-camera-id="door1"] .cam-poster');
-            const c = document.createElement('canvas');
-            c.width = img.naturalWidth; c.height = img.naturalHeight;
-            const x = c.getContext('2d');
-            x.drawImage(img, 0, 0);
-            const d = x.getImageData(0, 0, c.width, c.height).data;
-            let s = 0, n = 0, lo = 255, hi = 0;
-            for (let i = 0; i < d.length; i += 4) {
-                const v = (d[i] + d[i + 1] + d[i + 2]) / 3;
-                s += v; n++; lo = Math.min(lo, v); hi = Math.max(hi, v);
-            }
-            return [s / n, hi - lo];""")
-
-    # go2rtc's own reconnect, on either transport: over MSE its socket drops;
-    # over WebRTC (socket already closed) exactly what VideoRTC does when the
-    # peer connection fails.
-    DROP = """const el = document.querySelector('.cam-card[data-camera-id="door1"] video-stream');
-        if (el.ws) { el.ws.close(); return 'mse'; }
-        el.pc.close(); el.pcState = WebSocket.CLOSED; el.pc = null; el.onconnect();
-        return 'webrtc';"""
-
-    def test_socket_drop_reconnects_on_a_blur_of_the_last_frame(self):
-        """go2rtc's own reconnect (its socket or peer connection drops, then
-        the new source empties the <video>): the poster is a blur of the frame
-        on screen, taken before the 'emptied' that clears it, and the tile says
-        RECONNECTING (never CONNECTING) until video is back (PR #122, item 6)."""
-        self._page_open()
-        self._until(self.FRAMES + " >= 1", 20)
-        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 10)
-        n = len(self._tile_events())
-        transport = self.driver.execute_script(self.DROP)
-        self.assertIn(transport, ('mse', 'webrtc'))
-        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'emptied')", 40)
-        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'frame')", 40)
-        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'state:live')", 20)
-        ev = self._tile_events()[n:]
-        names = [e[0] for e in ev]
-        cap = names.index('src:capture')
-        self.assertLess(cap, names.index('emptied'), ev)
-        self.assertLess(cap, names.index('on'), ev)
-        live_again = names.index('state:live')
-        self.assertIn('state:reconnecting', names[:live_again], ev)
-        self.assertNotIn('state:connecting', names[:live_again], ev)
-        self.assertNotIn('src:fallback', names)
-        self.assertNotIn('src:inline', names)
-        mean, spread = self._poster_pixels()
-        self.assertGreater(spread, 10, 'a blur of real video, not a blank frame')
-
-    def test_webrtc_drop_keeps_its_blur_through_a_slow_reopen_and_a_watchdog_stop(self):
-        """WebRTC only (PR #122 review 2, item 1): the peer connection fails,
-        go2rtc's reopen comes late and its video never arrives, and the
-        watchdog stops the player. Through that whole gap the poster is the
-        blur taken before the close: never retaken from the ended source,
-        never handed off by the old source's frames, tile RECONNECTING."""
-        self._page_open(no_mse=True)
-        self._until(self.FRAMES + " >= 1", 30)
-        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 10)
-        n = len(self._tile_events())
-        transport = self.driver.execute_script("""
-            const c = document.querySelector('.cam-card[data-camera-id="door1"]');
-            const el = c.querySelector('video-stream');
-            window.__gap = () => {
-                const img = c.querySelector('.cam-poster');
-                return [img.dataset.kind, img.getAttribute('src'), c.dataset.state,
-                        c.classList.contains('poster-off'), el.classList.contains('has-frame')];
-            };
-            // The watchdog's stop: read the gap right after restartStream
-            // returns (its retry waits 1 s), then let video through again.
-            const w = console.warn;
-            console.warn = function (m) {
-                if (String(m).includes('restart #')) {
-                    __tile.events.push(['restart', 0, String(m)]);
-                    setTimeout(() => { __tile.atStop = __gap(); delete el.onpcvideo; }, 0);
-                }
-                return w.apply(this, arguments);
-            };
-            if (!el.pc) return 'not-webrtc';
-            el.onconnect = function () { window.__held = () => { delete el.onconnect; el.onconnect(); }; return false; };
-            el.pc.close(); el.pcState = WebSocket.CLOSED; el.pc = null; el.onconnect();
-            return 'webrtc';""")
-        self.assertEqual(transport, 'webrtc')
-        a = self.driver.execute_script("return __gap()")
-        self.assertEqual(a[0], 'capture')
-        self.assertTrue(a[1].startswith('data:image/jpeg'))
-        self.assertEqual(a[2:], ['reconnecting', False, False])
-        self.assertGreater(self._poster_pixels()[1], 10, 'a blur of real video, not a blank frame')
-        # The delayed reopen: the socket and a new peer connection come up,
-        # but its video never reaches the <video>.
-        time.sleep(2)
-        self.driver.execute_script("""
-            document.querySelector('.cam-card[data-camera-id="door1"] video-stream').onpcvideo = () => {};
-            __held();""")
-        self._until("""return !!document.querySelector('.cam-card[data-camera-id="door1"] video-stream').pc""", 10)
-        time.sleep(1)
-        self.assertEqual(self.driver.execute_script("return __gap()"), a)
-        # The watchdog gives up on it (no frame within START_GRACE) and stops the player.
-        self._until("return !!__tile.atStop", 40)
-        b = self.driver.execute_script("return __tile.atStop")
-        self.assertEqual(b[:2], a[:2], 'the stop kept the blur taken before the close')
-        self.assertEqual(b[2:], ['reconnecting', False, False])
-        # Video back: the restart's stream hands off as usual.
-        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'frame')", 40)
-        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'", 10)
-        ev = self._tile_events()[n:]
-        names = [e[0] for e in ev]
-        first = names.index('frame')
-        self.assertEqual(names.count('src:capture'), 1, ev)
-        self.assertLess(names.index('src:capture'), first, ev)
-        self.assertLess(names.index('restart'), first, ev)
-        self.assertNotIn('off', names[:first], ev)
-        self.assertNotIn('state:connecting', names[:names.index('state:live')], ev)
-    def _fs_streams(self):
-        """door1 with a high-res stream (p122_hi) over its grid one (p122_hi_low)."""
-        for name in ('p122_hi', 'p122_hi_low'):
-            source = urllib.parse.quote('ffmpeg:virtual?video#video=h264', safe='')
-            with urllib.request.urlopen(urllib.request.Request(
-                    f'{GO2RTC_CI_URL}/api/streams?name={name}&src={source}', method='PUT', data=b''), timeout=10):
-                pass
-            self.addCleanup(lambda n=name: urllib.request.urlopen(urllib.request.Request(
-                f'{GO2RTC_CI_URL}/api/streams?src={n}', method='DELETE'), timeout=10).close())
-
-    def test_high_res_loss_is_reconnecting_on_a_blur(self):
-        """Fullscreen high-res stalls: the tile shows a blur of the high-res
-        frame and RECONNECTING (not CONNECTING) until low-res plays (item 6)."""
-        from selenium.webdriver.common.by import By
-        self._fs_streams()
-        mode = patch('cameras.config.video_mode', return_value='mse')  # plays on rigs without WebRTC too
-        mode.start()
-        self.addCleanup(mode.stop)
-        self._page_open(stream_name='p122_hi', rtsp_url_low='rtsps://low')
-        self._until(self.FRAMES + " >= 1", 20)
-        card = self.driver.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="door1"]')
-        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
-        try:
-            self._until("return document.fullscreenElement !== null", 3)
-        except Exception:
-            self.skipTest("Browser did not enter fullscreen")
-        self._until("return document.querySelector('.cam-card[data-camera-id=\"door1\"]')"
-                    ".classList.contains('hi-live')", 30)
-        # Let high-res settle (MSE may buffer once, 'waiting', right after
-        # the reveal) so only the stall's events are judged.
-        live = "return document.querySelector('.cam-card[data-camera-id=\"door1\"]').dataset.state === 'live'"
-        self._until(live, 10)
-        time.sleep(3)
-        self._until(live, 10)
-        n = len(self._tile_events())
-        # Stall high-res (its frame count stops): the watchdog restarts it.
-        self.driver.execute_script("""
-            const v = document.querySelector('.cam-card[data-camera-id="door1"] video-stream.cam-hi').video;
-            const q = v.getVideoPlaybackQuality();
-            v.getVideoPlaybackQuality = () => q;""")
-        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'state:reconnecting')", 40)
-        self._until(f"return __tile.events.slice({n}).some(e => e[0] === 'state:live')", 40)
-        ev = self._tile_events()[n:]
-        names = [e[0] for e in ev]
-        live_again = names.index('state:live')
-        self.assertNotIn('state:connecting', names[:live_again], ev)
-        cap = names.index('src:capture')
-        self.assertLess(cap, names.index('state:reconnecting') + 1, ev)
-        self.assertLess(cap, names.index('on'), ev)
-        self.driver.execute_script("document.exitFullscreen()")
-
-    def _patched_sites(self):
-        """A second site tab (another camera on test_cam) next to door1's."""
-        from . import views
-        sites = views.get_protect_cameras()
-        other = dict(sites[0]['cameras'][0], camera_id='door2', name='Back Door')
-        sites.append({'name': 'Second Site', 'host': '192.168.10.2', 'cameras': [other]})
-        self.driver.refresh()
-        self._until("return document.readyState === 'complete'", 10)
-        return len(sites)
-
-    def test_js_blur_matches_the_server_blur(self):
-        """The reconnect blur (made in script, never ctx.filter) keeps no
-        more of a sharp scene than the server's blur does."""
-        import base64
-        self._page_open(prime=False, stream_name='p118_absent',
-                        before="Object.defineProperty(CanvasRenderingContext2D.prototype, 'filter', "
-                               "{set() { throw new Error('no filter'); }, get() { return 'none'; }});\n")
-        self._until("return !!window.__camBlurFrame", 10)
-        server = frames_mod.blurred(_checker_jpeg())
-        uri = self.driver.execute_async_script("""
-            const done = arguments[arguments.length - 1];
-            const img = new Image();
-            img.onload = () => done(__camBlurFrame(img, img.naturalWidth, img.naturalHeight)
-                                    .toDataURL('image/png'));
-            img.src = arguments[0];
-        """, 'data:image/jpeg;base64,' + base64.b64encode(_checker_jpeg()).decode())
-        js = base64.b64decode(uri.split(',', 1)[1])
-        coarse = frames_mod.blurred(_checker_jpeg(sq=160))
-        uri2 = self.driver.execute_async_script("""
-            const done = arguments[arguments.length - 1];
-            const img = new Image();
-            img.onload = () => done(__camBlurFrame(img, img.naturalWidth, img.naturalHeight)
-                                    .toDataURL('image/png'));
-            img.src = arguments[0];
-        """, 'data:image/jpeg;base64,' + base64.b64encode(_checker_jpeg(sq=160)).decode())
-        js2 = base64.b64decode(uri2.split(',', 1)[1])
-        print('BLUR DETAIL', _detail(server), _detail(js), _detail(coarse), _detail(js2))
-        self.assertLess(_detail(js), POPUP_POSTER_MAX_DETAIL)
-        # A coarse scene keeps its shapes in both, to within 15%.
-        self.assertAlmostEqual(_detail(js2), _detail(coarse), delta=0.15 * _detail(coarse))
-
-    # The A/B reporter (#118, b20 only). Time is shifted forward in the page
-    # (performance.now) to put the first frame late without waiting for it.
-    def _trial_page(self, shift_ms):
-        shift = ("const __pn = performance.now.bind(performance);"
-                 f"performance.now = () => __pn() + {shift_ms};\n")
-        return self._trial_page_before(shift)
-
-    def _trial_page_before(self, before):
-        import shutil
-        import tempfile
-        from . import trial
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp, True)
-        env = patch.dict(os.environ, {'BDH_DATA_DIR': tmp})
-        env.start()
-        self.addCleanup(env.stop)
-        token = trial.mint_load('blur', 600)
-        shift = ("const __f = window.fetch; window.fetch = (u, o) => { const r = __f(u, o);"
-                 " if (String(u).includes('trial/report')) r.then(x => { window.__trialPost = x.status; },"
-                 " e => { window.__trialPost = String(e); }); return r; };\n" + before)
-        self._page_open(before=shift, query=f'?trial={token}')
-        return trial
-
-    def _trial_report(self, trial, timeout=40):
-        self._until("return !!window.__camTrialSent", timeout)
-        for _ in range(150):
-            if trial.reports_path().exists():
-                return json.loads(trial.reports_path().read_text().splitlines()[0])
-            time.sleep(0.1)
-        self.fail('no report: %r' % self.driver.execute_script("return window.__trialPost"))
-
-    def test_trial_report_gives_a_late_tile_its_full_window(self):
-        # Shifted so the first frame lands at ~17 s, whatever this rig takes
-        # to go live (measured first): still before the 20 s cutoff, so the
-        # tile must get its full 10 s window.
-        # The first load also starts go2rtc's producer, so it's slow; time a
-        # second, warm one, like the trial load that follows.
-        took = 0
-        for _ in range(2):
-            t0 = time.monotonic()
-            self._page_open()
-            self._until(self.FRAMES + " >= 1", 30)
-            took = int((time.monotonic() - t0) * 1000)
-        trial = self._trial_page(max(0, 17000 - took))
-        rep = self._trial_report(trial)
-        self.assertEqual(rep['reason'], 'complete')
-        tile = rep['tiles'][0]
-        self.assertGreaterEqual(tile['first_ms'], 14000)
-        self.assertLess(tile['first_ms'], 20000)
-        self.assertGreaterEqual(rep['sent_ms'], tile['first_ms'] + 10000)
-        self.assertLess(rep['sent_ms'], 31000)
-        self.assertTrue(tile['complete'])
-        self.assertEqual(tile['window_ms'], 10000)
-        self.assertGreater(tile['total'], 0)
-        self.assertEqual((rep['arm'], tile['poster'], tile['poster_w']), ('blur', 'inline', 32))
-        self.assertTrue(rep['framed'] is False)
-        # What the harness pins the run on (PR #122 review 2, item 5).
-        self.assertIs(rep['filtered'], False)
-        self.assertEqual(rep['load']['cams'], [tile['cam']])
-        self.assertEqual(rep['load']['role'], 'admin')
-        self.assertTrue(rep['load']['site'])
-
-    def _trial_unobserved(self, before):
-        trial = self._trial_page_before(before)
-        rep = self._trial_report(trial)
-        return rep['tiles'][0]
-
-    def test_trial_window_while_hidden_is_incomplete(self):
-        """A window the page couldn't observe (hidden part way) is
-        incomplete, whatever its counts (PR #122 review, item 1)."""
-        hide = ("Object.defineProperty(document, 'hidden', {get: () => !!window.__hide});\n"
-                "window.__camHideLater = () => { window.__hide = true;"
-                " document.dispatchEvent(new Event('visibilitychange')); };\n")
-        trial = self._trial_page_before(hide)
-        self._until(self.FRAMES + " >= 1", 20)
-        self.driver.execute_script("__camHideLater()")
-        tile = self._trial_report(trial)['tiles'][0]
-        self.assertEqual(tile['unobserved'], 'hidden')
-        self.assertFalse(tile['complete'])
-
-    def test_trial_window_without_counters_is_incomplete(self):
-        tile = self._trial_unobserved("delete HTMLVideoElement.prototype.getVideoPlaybackQuality;\n")
-        self.assertEqual(tile['unobserved'], 'no_counters')
-        self.assertFalse(tile['complete'])
-
-    def test_trial_window_with_a_replaced_player_is_incomplete(self):
-        trial = self._trial_page_before('')
-        self._until(self.FRAMES + " >= 1", 20)
-        # What the page sees when a player's source is swapped mid-window.
-        self.driver.execute_script(
-            "document.querySelector('.cam-card[data-camera-id=\"door1\"] video-stream').video"
-            ".dispatchEvent(new Event('emptied'))")
-        tile = self._trial_report(trial)['tiles'][0]
-        self.assertEqual(tile['unobserved'], 'replaced')
-        self.assertFalse(tile['complete'])
-
-    def test_trial_report_cut_short_is_incomplete(self):
-        trial = self._trial_page(0)
-        self._until(self.FRAMES + " >= 1", 20)
-        time.sleep(4)
-        self.driver.get('about:blank')
-        for _ in range(50):
-            if trial.reports_path().exists():
-                break
-            time.sleep(0.1)
-        rep = json.loads(trial.reports_path().read_text().splitlines()[0])
-        self.assertEqual(rep['reason'], 'pagehide')
-        self.assertFalse(rep['tiles'][0]['complete'])
-        self.assertLess(rep['tiles'][0]['window_ms'], 10000)
-
-    # The reporter itself, on detached tiles with scripted counters and its
-    # own clock (PR #122 review 2, item 3).
-    REPORTER = """
-        const mk = (cam) => {
-            const card = document.createElement('div');
-            card.className = 'cam-card';
-            card.dataset.cameraId = cam;
-            card.innerHTML = '<video-stream data-active="true"><video></video></video-stream>';
-            const v = card.querySelector('video');
-            v.q = {totalVideoFrames: 0, droppedVideoFrames: 0};
-            v.getVideoPlaybackQuality = () => Object.assign({}, v.q);
-            return card;
-        };
-        window.__T = 0;
-        window.__sent = [];
-        window.__cards = {a: mk('a'), b: mk('b')};
-        window.__rep = __camTrialReporter([__cards.a, __cards.b], () => __T, b => __sent.push(b));
-        window.__q = (cam, t, d) => { const v = __cards[cam].querySelector('video'); v.q = {totalVideoFrames: t, droppedVideoFrames: d}; };
-        window.__at = (ms) => { __T = ms; return __rep.tick(); };
-    """
-
-    def _reporter(self, steps):
-        self._page_open()
-        self._until("return !!window.__camTrialReporter", 10)
-        return self.driver.execute_script(self.REPORTER + steps)
-
-    def test_reporter_freezes_each_tiles_first_frame_cutoff(self):
-        """Tile a shows at 12 s, so its window keeps the report open to 22 s;
-        tile b's first frame at 21 s comes after its own 20 s cutoff, so b
-        stays no_frame instead of starting a window of its own."""
-        out = self._reporter("""
-            __at(12000); __rep.shown(__cards.a);
-            __q('a', 100, 0); __at(18000);
-            const before = __at(20500);          // a's window is still open
-            __T = 21000; __rep.shown(__cards.b);  // b's first frame, too late
-            __q('a', 300, 2);
-            const done = __at(22000);
-            __rep.send('complete');
-            return [before, done, __sent[0]];""")
-        before, done, body = out
-        a, b = body['tiles']
-        self.assertFalse(before)
-        self.assertTrue(done)
-        self.assertIsNone(b['first_ms'])
-        self.assertEqual(b['unobserved'], 'no_frame')
-        self.assertFalse(b['complete'])
-        self.assertEqual((a['first_ms'], a['window_ms'], a['total'], a['dropped']), (12000, 10000, 300, 2))
-        self.assertTrue(a['complete'])
-        self.assertIsNone(body['all_live_ms'])
-
-    def test_reporter_reads_counters_before_a_source_change_and_flags_resets(self):
-        out = self._reporter("""
-            __at(1000); __rep.shown(__cards.a); __rep.shown(__cards.b);
-            // a: the source changes (its hook reads first), then counters reset.
-            __q('a', 90, 3); __rep.source(__cards.a); __q('a', 10, 0);
-            // b: counters reset with no warning; what came after the last read is lost.
-            __q('b', 60, 1); __at(4000); __q('b', 5, 0);
-            __q('a', 40, 1); __q('b', 30, 0); __at(11500);
-            __rep.send('complete');
-            return __sent[0].tiles;""")
-        a, b = out
-        self.assertEqual((a['total'], a['dropped']), (90 + 40, 3 + 1))
-        self.assertEqual(a['unobserved'], 'replaced')
-        self.assertEqual(b['unobserved'], 'replaced')
-        self.assertFalse(a['complete'] or b['complete'])
-        self.assertEqual((b['total'], b['dropped']), (60 + 30, 1))
-
-    def test_reporter_reads_counters_one_last_time_on_pagehide(self):
-        out = self._reporter("""
-            __at(1000); __rep.shown(__cards.a);
-            __q('a', 100, 0); __at(3000);
-            __q('a', 180, 7); __T = 4000;
-            __rep.send('pagehide');
-            return __sent[0].tiles[0];""")
-        self.assertEqual((out['total'], out['dropped'], out['window_ms']), (180, 7, 3000))
-        self.assertEqual(out['unobserved'], 'short')
-        self.assertFalse(out['complete'])
-
-    def test_reporter_counts_black_until_the_poster_is_visible(self):
-        """gap_ms: the poster counts once it is actually visible (loaded and
-        not faded out), not when its image is ready; else the first frame."""
-        out = self._reporter("""
-            const img = document.createElement('img');
-            img.className = 'cam-poster';
-            img.style.opacity = '0';
-            img.style.transition = 'none';
-            img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-            __cards.a.appendChild(img);
-            document.body.appendChild(__cards.a);
-            __cards.a.style.display = 'block';
-            return new Promise(done => img.decode().then(() => {
-                const r = __camTrialReporter([__cards.a, __cards.b], () => __T, b => __sent.push(b));
-                r.paint(300);                    // loaded but transparent
-                img.style.opacity = '1';
-                r.paint(700);                    // now it shows
-                __T = 900; r.shown(__cards.a);
-                __T = 1500; r.shown(__cards.b);  // b: no poster, black until its frame
-                __cards.a.remove();
-                done(r.send('deadline').tiles);
-            }));""")
-        a, b = out
-        self.assertEqual((a['poster_ms'], a['gap_ms']), (700, 700))
-        self.assertEqual((b['poster_ms'], b['gap_ms']), (None, 1500))
-        self.assertEqual((a['poster'], a['poster_w'], b['poster'], b['poster_w']), ('inline', 1, 'none', 0))
-        self.assertFalse(a['gap_censored'] or b['gap_censored'])
-
-    def test_reporter_records_the_poster_without_video_and_censors_a_blank_tile(self):
-        """PR #122 review 3, item 2: the poster's width is recorded when it
-        becomes visible even if no frame ever follows, and a tile that shows
-        nothing reports its gap censored at the report time, not null."""
-        out = self._reporter("""
-            const img = document.createElement('img');
-            img.className = 'cam-poster';
-            img.style.transition = 'none';
-            img.dataset.kind = 'fallback';
-            img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-            __cards.a.appendChild(img);
-            document.body.appendChild(__cards.a);
-            __cards.a.style.display = 'block';
-            return new Promise(done => img.decode().then(() => {
-                const r = __camTrialReporter([__cards.a, __cards.b], () => __T, b => __sent.push(b));
-                r.paint(400);
-                img.removeAttribute('src');      // later gone: what it was when visible counts
-                __T = 31000;
-                __cards.a.remove();
-                done(r.send('deadline').tiles);
-            }));""")
-        a, b = out
-        self.assertEqual((a['first_ms'], a['poster'], a['poster_w'], a['poster_ms']), (None, 'fallback', 1, 400))
-        self.assertEqual((a['gap_ms'], a['gap_censored']), (400, False))
-        self.assertEqual((b['poster'], b['poster_w'], b['gap_ms'], b['gap_censored']), ('none', 0, 31000, True))
-
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
         from selenium.webdriver.common.by import By
@@ -4333,7 +3694,6 @@ from datetime import datetime, timedelta, timezone as dt_tz  # noqa: E402
 from django.utils import timezone as dj_tz  # noqa: E402
 from . import events as ev_mod  # noqa: E402
 from . import frames as frames_mod  # noqa: E402
-from . import views as views_mod  # noqa: E402
 from .models import ProtectEvent  # noqa: E402
 
 
@@ -4803,9 +4163,6 @@ class EventViewTests(TestCase):
                 patch("cameras.frames._ensure_warmer"):
             c = self._admin()
             self.assertEqual(c.get("/cameras/snapshot/cam1/?w=160").status_code, 404)
-            # Backed off for a while after a failure: refused, not refetched.
-            self.assertEqual(c.get("/cameras/snapshot/cam1/?w=160").status_code, 503)
-            frames_mod._backoff.clear()
             self.assertEqual(c.get("/cameras/snapshot/cam1/?w=160").content, b"img")
 
     def test_clip_window_is_capped(self):
@@ -4985,11 +4342,8 @@ class EventTemplateTests(TestCase):
         mock_cameras.return_value = self.CAMS
         with patch("cameras.policy.is_admin", return_value=True):
             html = Client().get("/cameras/").content.decode()
-        # First (visible) site's stills: never the sharp still by URL (#118);
-        # an uncached one is the blur fallback, loaded after the page.
-        self.assertIn('<img class="cam-poster cold" alt="" data-kind="fallback" '
-                      'data-src="/cameras/snapshot/cam1/?live=blur">', html)
-        self.assertNotIn('?w=640', html)
+        # First (visible) site's stills load eagerly with the page
+        self.assertIn('<img class="cam-poster" alt="" src="/cameras/snapshot/cam1/?w=640">', html)
         # Multi-line {# #} isn't a Django comment: it renders as text that pushes the video down
         self.assertNotIn('{#', html)
         self.assertIn('class="ev-rail"', html)
@@ -5005,19 +4359,15 @@ class EventTemplateTests(TestCase):
         import time
         from cameras import frames
         mock_cameras.return_value = self.CAMS
-        source = _checker_jpeg()
-        cached = {("cam1", 640): [time.monotonic(), source, 0, time.time()]}
+        cached = {("cam1", 640): [time.monotonic(), b"jpg", 0]}
         with patch("cameras.policy.is_admin", return_value=True), \
-                patch.dict(frames._live, cached, clear=True), \
-                patch.dict(frames._derived, {}, clear=True):
+                patch.dict(frames._live, cached, clear=True):
             html = Client().get("/cameras/").content.decode()
-            stale = {("cam1", 640): [time.monotonic() - frames.LIVE_MAX_AGE - 1, source, 0, time.time()]}
+            stale = {("cam1", 640): [time.monotonic() - frames.LIVE_MAX_AGE - 1, b"jpg", 0]}
             with patch.dict(frames._live, stale, clear=True):
                 old = Client().get("/cameras/").content.decode()
-        self.assertIn('<img class="cam-poster" alt="" data-kind="inline" src="data:image/jpeg;base64,', html)
-        assertCameraPagePostersBlurred(self, html, source)
-        self.assertIn('data-src="/cameras/snapshot/cam1/?live=blur"', old)
-        assertCameraPagePostersBlurred(self, old, source)
+        self.assertIn('<img class="cam-poster" alt="" src="data:image/jpeg;base64,anBn">', html)
+        self.assertIn('src="/cameras/snapshot/cam1/?w=640"', old)
 
     @patch("cameras.views._cached_poster", return_value=None)
     @patch("cameras.views._register_streams_with_go2rtc")
@@ -5177,29 +4527,6 @@ class PopupPosterAssertions:
         return images
 
 
-def assertCameraPagePostersBlurred(tc, html, source=None):
-    """Every poster on a rendered Cameras page is the tiny blur, inline or
-    as the ``?live=blur`` fallback; never the sharp still (#118)."""
-    import base64
-    import io
-    import re
-    from PIL import Image
-    if source is not None:
-        tc.assertNotIn(base64.b64encode(source).decode()[:200], html)
-    imgs = re.findall(r'<img class="cam-poster[^"]*"[^>]*>', html)
-    for img_tag in imgs:
-        src = re.search(r'\ssrc="([^"]*)"', img_tag)
-        if src:
-            tc.assertTrue(src.group(1).startswith('data:image/jpeg;base64,'), img_tag[:120])
-            data = base64.b64decode(src.group(1).split(',', 1)[1])
-            tc.assertLessEqual(Image.open(io.BytesIO(data)).width, POPUP_POSTER_MAX_W)
-            tc.assertLess(_detail(data), POPUP_POSTER_MAX_DETAIL)
-        lazy = re.search(r'data-src="([^"]*)"', img_tag)
-        if lazy:
-            tc.assertRegex(lazy.group(1), r'^/cameras/snapshot/[^/?]+/\?live=blur$')
-    return imgs
-
-
 @override_settings(
     GO2RTC_URL='http://localhost:1984',
     **protect_settings([{'host': '192.168.10.1', 'api_key': 'k', 'name': 'Test Site'}]),
@@ -5296,13 +4623,14 @@ class PopupPosterTests(PopupPosterAssertions, TestCase):
             time.sleep(0.02)
         self.fetch.assert_called_once_with(("cam1", 640))
 
-    def test_camera_page_posters_are_blurred_too(self):
-        # #118: the Cameras page shows the same blur, never the sharp still.
+    def test_camera_page_posters_unchanged(self):
+        # The Cameras page keeps the sharp still, even after a pop-up blurred it.
+        import base64
         self.popup()
         with patch("cameras.policy.is_admin", return_value=True):
             html = Client().get("/cameras/").content.decode()
-        self.assertIn('data-kind="inline" src="data:image/jpeg;base64,', html)
-        assertCameraPagePostersBlurred(self, html, self.source)
+        self.assertIn('<img class="cam-poster" alt="" src="data:image/jpeg;base64,'
+                      f'{base64.b64encode(self.source).decode()}">', html)
 
 
 class LiveDerivedTests(SimpleTestCase):
@@ -5367,91 +4695,19 @@ class LiveDerivedTests(SimpleTestCase):
             # The still is refreshed while this one converts.
             frames_mod._refresh(self.KEY, lambda key: b"two")
             return b"blur:" + data
-        # Neither published nor served: it's a blur of a still that's gone.
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', slow), (None, 'busy'))
+        self.assertEqual(frames_mod.live_derived(self.KEY, 'blur', slow), b"blur:one")
         self.assertNotIn((self.KEY, 'blur'), frames_mod._derived)
         self.assertEqual(self.derive(), b"blur:two")
 
-    def test_a_conversion_overtaken_by_a_clear_or_eviction_is_not_served(self):
-        def cleared(data):
-            frames_mod.live_clear()
-            return b"blur:" + data
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', cleared), (None, 'busy'))
-        import time
-        frames_mod._live[self.KEY] = [time.monotonic(), b"one", 0]
-
-        def evicted(data):
-            with frames_mod._live_lock:
-                del frames_mod._live[self.KEY]
-            return b"blur:" + data
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', evicted), (None, 'busy'))
-        self.assertEqual(frames_mod._derived, {})
-
-    def test_a_still_that_expires_while_converting_is_not_served(self):
-        """Freshness is checked again at publication (PR #122 review 2, item 2):
-        the entry is the same still, but it aged past LIVE_MAX_AGE meanwhile."""
-        import time
-        frames_mod._live[self.KEY] = [time.monotonic(), b"one", 0, time.time()]
-
-        def ages(data):
-            with frames_mod._live_lock:
-                frames_mod._live[self.KEY][0] -= frames_mod.LIVE_MAX_AGE + 1
-            return b"blur:" + data
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', ages), (None, 'missing'))
-        self.assertEqual(frames_mod._derived, {})
-        self.assertEqual(frames_mod._negative, {})
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make), (None, 'missing'))
-
-    def test_window_is_checked_against_the_entry_served(self):
-        import time
-        now = time.time()
-        frames_mod._live[self.KEY] = [time.monotonic(), b"old", 0, now - 3600]
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
-                         (None, 'window'))
-        frames_mod._live[self.KEY] = [time.monotonic(), b"nowall", 0]  # fetch time unknown
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
-                         (None, 'window'))
-        self.assertEqual(self.made, [])
-        frames_mod._live[self.KEY] = [time.monotonic(), b"new", 0, now]
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
-                         (b"blur:new", 'ok'))
-
-        # A refresh to an out-of-window entry while converting: not served.
-        def swap(data):
-            frames_mod._live[self.KEY] = [time.monotonic(), b"older", 0, now - 3600]
-            return b"blur:" + data
-        frames_mod.live_reset_derived()
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', swap, since=now - 60),
-                         (None, 'busy'))
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make, since=now - 60),
-                         (None, 'window'))
-
     def test_failure_and_busy_are_none(self):
-        import time
-
         def boom(data):
             raise OSError("bad jpeg")
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', boom), (None, 'failed'))
-        # A still that failed isn't converted again (it would fail the same way).
-        self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make), (None, 'failed'))
-        frames_mod._live[self.KEY] = [time.monotonic(), b"two", 0]
+        self.assertIsNone(frames_mod.live_derived(self.KEY, 'blur', boom))
         self.assertIsNone(frames_mod.live_derived(self.KEY, 'blur', lambda d: b""))
-        frames_mod._live[self.KEY] = [time.monotonic(), bytes(bytearray(b"one")), 0]
-        # Both decode slots taken (history scrubs): busy, no wait, no conversion.
-        for _ in range(frames_mod.DECODE_SLOTS):
-            frames_mod._decode_slots.acquire()
-        try:
-            self.assertEqual(frames_mod.live_derive(self.KEY, 'blur', self.make), (None, 'busy'))
-        finally:
-            for _ in range(frames_mod.DECODE_SLOTS):
-                frames_mod._decode_slots.release()
+        with frames_mod._derive_slot:
+            self.assertIsNone(self.derive())
         self.assertEqual(self.made, [])
         self.assertEqual(self.derive(), b"blur:one")
-
-    def test_oversized_output_is_a_failure(self):
-        self.assertIsNone(frames_mod.live_derived(
-            self.KEY, 'blur', lambda d: b"x" * (frames_mod.DERIVED_MAX_BYTES + 1)))
-        self.assertNotIn((self.KEY, 'blur'), frames_mod._derived)
 
     def test_blurred_is_tiny_and_blurred(self):
         import io
@@ -5472,28 +4728,26 @@ class LiveDerivedTests(SimpleTestCase):
         # Whoever gets the slot next must find the result, not convert again.
         import threading
 
-        real = frames_mod._decode_slots
+        real = frames_mod._derive_slot
         derive = self.derive
-        seen = []
 
         class Hooked:
             fired = False
 
-            def acquire(self, blocking=True, timeout=None):
-                return real.acquire(blocking) if timeout is None else real.acquire(timeout=timeout)
+            def acquire(self, blocking=True):
+                return real.acquire(blocking)
 
             def release(self):
                 real.release()
                 if not Hooked.fired:
                     Hooked.fired = True
-                    other = threading.Thread(target=lambda: seen.append(derive()))
+                    other = threading.Thread(target=derive)
                     other.start()
                     other.join()
 
-        with patch("cameras.frames._decode_slots", Hooked()):
+        with patch("cameras.frames._derive_slot", Hooked()):
             self.assertEqual(self.derive(), b"blur:one")
         self.assertTrue(Hooked.fired)
-        self.assertEqual(seen, [b"blur:one"])
         self.assertEqual(self.made, [b"one"])
 
     def test_parallel_requests_convert_once(self):
@@ -5593,11 +4847,6 @@ class LiveWarmTests(SimpleTestCase):
             gate.set()
             self._wait_idle(key)
             self.assertEqual(calls, [key])
-            # Protect failed: backed off, the next pop-ups don't ask again...
-            self.assertIsNone(views._cached_poster("cam1"))
-            self.assertEqual(calls, [key])
-            # ...until the backoff is over.
-            frames_mod._backoff[key] = 0
             self.assertIsNone(views._cached_poster("cam1"))
             self._wait_idle(key)
         self.assertEqual(calls, [key, key])
@@ -5767,6 +5016,7 @@ class PopupStoredConfigTests(TestCase):
         what was blocking, rather than surfacing as a missing pop-up."""
         if not self.events.flush(5):
             import sys
+            import threading
             import traceback
             stacks = "\n".join(f"--- {t.name}\n" + "".join(traceback.format_stack(sys._current_frames()[t.ident]))
                                for t in threading.enumerate() if t.ident in sys._current_frames())
@@ -6577,8 +5827,6 @@ class GuestEndpointTests(GuestTestCase):
     EXEMPT = {
         "camera_rtc_diag", "camera_rtc_events", "camera_popup_timing",  # browser diagnostics posted to the log
         "camera_go2rtc_script",  # go2rtc's player code
-        # #118 A/B (b20 only): credential-gated, no camera data (TrialTests).
-        "camera_trial_control", "camera_trial_report",
     }
     SETTINGS = {"cameras_settings", "cameras_popups", "cameras_guests", "cameras_popup_entities",
                 "cameras_nvrs", "cameras_nvr_save", "cameras_nvr_remove", "cameras_nvr_test",
@@ -7332,844 +6580,1347 @@ class PopupPushPrefetchTests(SimpleTestCase):
             prefetch.assert_called_once_with()
 
 
-# ---- #118: Cameras page blur, live cache bounds, A/B credentials --------
+# --- Thread budget (#118) ---
 
-def _png(w=1920, h=1080):
-    import io
-    from PIL import Image
-    out = io.BytesIO()
-    Image.new('L', (w, h), 128).save(out, 'PNG')
-    return out.getvalue()
+class _ThreadBudget:
+    """Patches Thread.start so app threads past ``cap`` fail as the pid limit does.
 
+    Threads named ``burst-*`` (the test's own request threads, standing in
+    for the server's) aren't counted. App threads already running when the
+    budget starts (shared pools from earlier tests) are.
+    """
+    APP_PREFIXES = ("live-fetch", "go2rtc-put", "protect-", "poster-warmer", "ThreadPoolExecutor")
 
-class LiveBlurEndpointTests(GuestTestCase):
-    """``snapshot/<id>/?live=blur``: only ever the tiny blur, under the
-    guest rules, with every check before any cache or Protect work."""
-
-    def setUp(self):
-        super().setUp()
-        frames_mod.clear()
-        self.addCleanup(frames_mod.clear)
-        self.source = _checker_jpeg()
-        self.fetched = []
-
-        def fetch(key):
-            self.fetched.append(key)
-            return self.source
-        for p in (patch("cameras.frames._ensure_warmer"),
-                  patch("cameras.views._fetch_live", side_effect=fetch)):
-            p.start()
-            self.addCleanup(p.stop)
-        self.guests(events="24h")
-
-    def get(self, cid, query="?live=blur"):
-        return self.client.get(f"/cameras/snapshot/{cid}/{query}")
-
-    def assertBlur(self, resp):
-        import io
-        from PIL import Image
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp["Content-Type"], "image/jpeg")
-        self.assertEqual(resp["Cache-Control"], "no-store")
-        self.assertNotEqual(resp.content, self.source)
-        self.assertLessEqual(len(resp.content), frames_mod.DERIVED_MAX_BYTES)
-        self.assertLessEqual(Image.open(io.BytesIO(resp.content)).width, POPUP_POSTER_MAX_W)
-        self.assertLess(_detail(resp.content), POPUP_POSTER_MAX_DETAIL)
-
-    def test_cold_fetches_once_then_serves_the_cached_blur(self):
-        before = frames_mod.stats["conversions"]
-        self.assertBlur(self.get("pub"))
-        self.assertBlur(self.get("pub"))
-        self.assertEqual(self.fetched, [("pub", 640)])
-        self.assertEqual(frames_mod.stats["conversions"] - before, 1)
-
-    def test_admin_cold(self):
-        self.is_admin = True
-        self.assertBlur(self.get("priv"))
-
-    def test_other_parameters_are_refused(self):
-        for query in ("?live=blur&w=640", "?live=sharp", "?live=blur&ts=1", "?live="):
-            with self.subTest(query=query):
-                resp = self.get("pub", query)
-                self.assertEqual(resp.status_code, 400)
-                self.assertEqual(resp["Cache-Control"], "no-store")
-        self.assertEqual(self.fetched, [])
-
-    def test_hidden_and_unknown_cameras_do_no_work(self):
-        import time as _t
-        frames_mod._live[("priv", 640)] = [_t.monotonic(), self.source, 0, _t.time()]
-        with patch("cameras.frames.live_derive") as derive, patch("cameras.frames.live_peek_meta") as peek:
-            self.assertEqual(self.get("priv").status_code, 404)
-            self.assertEqual(self.get("nope").status_code, 404)
-            self.is_admin = True
-            self.assertEqual(self.get("nope").status_code, 404)  # can_view is True for admins
-        derive.assert_not_called()
-        peek.assert_not_called()
-        self.assertEqual(self.fetched, [])
-
-    def test_events_off_guest_is_refused_without_work(self):
-        self.guests(events="off")
-        with patch("cameras.frames.live_derive") as derive:
-            resp = self.get("pub")
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp["Cache-Control"], "no-store")
-        derive.assert_not_called()
-        self.assertEqual(self.fetched, [])
-
-    def _since(self, minutes_ago):
-        local = dj_tz.localtime(dj_tz.now() - timedelta(minutes=minutes_ago)).replace(tzinfo=None)
-        self.guests(events="since", events_since=local.isoformat())
-
-    def test_guest_window_covers_cached_stills(self):
-        import time as _t
-        self._since(30)
-        # Cached before the window opened: not for this guest, live or not.
-        frames_mod._live[("pub", 640)] = [_t.monotonic(), self.source, 0, _t.time() - 3600]
-        resp = self.get("pub")
-        self.assertEqual((resp.status_code, resp["X-Poster"]), (204, "window"))
-        # Fetch time unknown (an entry from before b20): denied too.
-        frames_mod._live[("pub", 640)] = [_t.monotonic(), self.source, 0]
-        self.assertEqual(self.get("pub")["X-Poster"], "window")
-        # Fetched inside the window: served.
-        frames_mod._live[("pub", 640)] = [_t.monotonic(), self.source, 0, _t.time() - 60]
-        self.assertBlur(self.get("pub"))
-        self.assertEqual(self.fetched, [])
-        # An admin isn't limited.
-        self.is_admin = True
-        frames_mod._live[("pub", 640)] = [_t.monotonic(), self.source, 0, _t.time() - 3600]
-        self.assertBlur(self.get("pub"))
-
-    def test_bad_stills_are_204_never_the_source(self):
-        import time as _t
-        for bad in (b"junk", b"\xff\xd8\xff\xe0garbage", _png(), _jpeg(1, 60000), _jpeg(8000, 2100),
-                    b"x" * (frames_mod.BLUR_MAX_BYTES + 1)):
-            with self.subTest(size=len(bad)):
-                frames_mod.clear()
-                frames_mod._live[("pub", 640)] = [_t.monotonic(), bad, 0, _t.time()]
-                resp = self.get("pub")
-                self.assertEqual(resp.status_code, 204)
-                self.assertEqual(resp.content, b"")
-                self.assertEqual(resp["X-Poster"], "failed")
-
-    def test_fetch_failure_busy_and_missing(self):
-        self.source = None
-        resp = self.get("pub")
-        self.assertEqual((resp.status_code, resp["X-Poster"]), (204, "missing"))
-        # Backed off: refused at once, Protect isn't asked again.
-        resp = self.get("pub")
-        self.assertEqual((resp.status_code, resp["X-Poster"]), (204, "busy"))
-        self.assertEqual(len(self.fetched), 1)
-        with patch("cameras.frames.live_fetch", side_effect=frames_mod.Busy("x")):
-            self.assertEqual(self.get("shed")["X-Poster"], "busy")
-
-
-class CameraPageBlurTests(GuestTestCase):
-    """The Cameras page's posters (#118): inline blur when cached, else the
-    fallback, within the inline budget and the guest window."""
-
-    def setUp(self):
-        super().setUp()
-        frames_mod.clear()
-        self.addCleanup(frames_mod.clear)
-        self.source = _checker_jpeg()
-        for p in (patch("cameras.frames._ensure_warmer"),):
-            p.start()
-            self.addCleanup(p.stop)
-        fetch = patch("cameras.views._fetch_live")
-        self.fetch = fetch.start()
-        self.addCleanup(fetch.stop)
-        self.guests(events="24h")
-
-    def prime(self, *cids, wall=None):
-        import time as _t
-        for cid in cids:
-            frames_mod._live[(cid, 640)] = [_t.monotonic(), self.source, 0, wall or _t.time()]
-
-    def page(self, query=""):
-        html = self.client.get(f"/cameras/{query}").content.decode()
-        assertCameraPagePostersBlurred(self, html, self.source)
-        return html
-
-    def test_cached_tiles_inline_the_blur_and_cold_ones_fall_back(self):
-        self.prime("pub")
-        html = self.page()
-        self.assertEqual(html.count('data-kind="inline" src="data:image/jpeg;base64,'), 1)
-        self.assertIn('data-src="/cameras/snapshot/shed/?live=blur"', html)
-        self.fetch.assert_not_called()  # the page never fetches; the fallback does
-
-    def test_inline_budget(self):
-        self.prime("pub", "shed")
-        with patch("cameras.views.INLINE_MAX_TILES", 1):
-            html = self.page()
-        self.assertEqual(html.count('data-kind="inline"'), 1)
-        self.assertEqual(html.count('?live=blur"'), 1)
-        with patch("cameras.views.INLINE_BUDGET_S", -1):
-            html = self.page()
-        self.assertEqual(html.count('data-kind="inline"'), 0)
-        self.assertEqual(html.count('?live=blur"'), 2)
-
-    def test_still_from_before_a_guests_window_is_not_shown(self):
-        import time as _t
-        local = dj_tz.localtime(dj_tz.now() - timedelta(minutes=30)).replace(tzinfo=None)
-        self.guests(events="since", events_since=local.isoformat())
-        self.prime("pub", wall=_t.time() - 3600)
-        html = self.page()
-        self.assertNotIn('data-kind="inline"', html)
-        self.assertIn('data-kind="none"', html)
-        self.assertNotIn('/snapshot/pub/?live=blur', html)
-
-    def test_events_off_guest_gets_no_posters(self):
-        self.guests(events="off")
-        self.prime("pub", "shed")
-        with patch("cameras.frames.live_derive") as derive:
-            html = self.page()
-        self.assertNotIn('class="cam-poster', html)
-        derive.assert_not_called()
-
-    def test_bad_still_has_no_poster_and_no_fallback(self):
-        import time as _t
-        frames_mod._live[("pub", 640)] = [_t.monotonic(), _png(), 0, _t.time()]
-        html = self.page()
-        self.assertIn('data-kind="none"', html)
-        self.assertNotIn('/snapshot/pub/?live=blur', html)
-
-    def test_url_cannot_pick_an_arm(self):
-        self.prime("pub", "shed")
-        for query in ("?poster=sharp", "?poster=none", "?arm=sharp", "?trial=nope"):
-            with self.subTest(query=query):
-                resp = self.client.get(f"/cameras/{query}")
-                self.assertEqual(resp.context["poster_arm"], "blur")
-                self.assertEqual(resp.context["trial_id"], "")
-                assertCameraPagePostersBlurred(self, resp.content.decode(), self.source)
-
-    def test_sharp_arm_serves_only_fresh_eligible_stills(self):
-        """The A/B's sharp baseline obeys the blur arm's rules: no still
-        from before a guest's window, none expired, nothing but a JPEG."""
-        import time as _t
-        from django.test import RequestFactory
-        local = dj_tz.localtime(dj_tz.now() - timedelta(minutes=30)).replace(tzinfo=None)
-        self.guests(events="since", events_since=local.isoformat())
-        request = RequestFactory().get("/cameras/")
-
-        def sharp(entry):
-            frames_mod.clear()
-            if entry is not None:
-                frames_mod._live[("pub", 640)] = entry
-            streams = [{"camera_id": "pub"}]
-            views_mod._inline_posters(streams, request, "sharp")
-            return streams[0].get("poster")
-        now = _t.monotonic()
-        self.assertIsNone(sharp([now, self.source, 0, _t.time() - 3600]))  # before the window
-        self.assertIsNone(sharp([now, self.source, 0]))                      # fetch time unknown
-        self.assertIsNone(sharp([now - frames_mod.LIVE_MAX_AGE - 1, self.source, 0, _t.time()]))
-        self.assertIsNone(sharp([now, _png(), 0, _t.time()]))                # not a JPEG
-        self.assertEqual(sharp([now, self.source, 0, _t.time()]), views_mod._data_uri(self.source))
-        self.is_admin = True  # no window
-        self.assertEqual(sharp([now, self.source, 0, _t.time() - 3600]), views_mod._data_uri(self.source))
-
-
-class LiveBlurConcurrencyTests(SimpleTestCase):
-    """N parallel cold ``?live=blur`` requests through the real view, on
-    plain threads (no live server, no serial lock): one Protect fetch, one
-    conversion, every request served the same blur (#118)."""
-
-    N = 8
-
-    def setUp(self):
-        frames_mod.clear()
-        self.addCleanup(frames_mod.clear)
-        self.fetches = []
+    def __init__(self, cap):
+        import threading
+        self.cap = cap
         self.lock = threading.Lock()
-        source = _checker_jpeg()
+        self.live = sum(1 for t in threading.enumerate()
+                        if t.is_alive() and t.name.startswith(self.APP_PREFIXES))
+        self.peak = self.live
+        self.refused = 0
+        self._real = threading.Thread.start
+        self._patch = patch.object(threading.Thread, "start", lambda thread: self._start(thread))
 
-        def fetch(key):
+    def _start(self, thread):
+        if thread.name.startswith("burst-"):
+            return self._real(thread)
+        with self.lock:
+            if self.live >= self.cap:
+                self.refused += 1
+                raise RuntimeError("can't start new thread")
+            self.live += 1
+            self.peak = max(self.peak, self.live)
+        run = thread.run
+
+        def counted():
+            try:
+                run()
+            finally:
+                with self.lock:
+                    self.live -= 1
+        thread.run = counted
+        try:
+            return self._real(thread)
+        except BaseException:
             with self.lock:
-                self.fetches.append(key)
-            time.sleep(0.3)  # every request arrives while it runs
-            return source
-        for target, kw in (
-            ("cameras.frames._ensure_warmer", {}),
-            ("cameras.views._fetch_live", {"side_effect": fetch}),
-            ("cameras.views.get_protect_cameras", {"return_value": GUEST_SITES}),
-            ("cameras.policy.is_admin", {"return_value": True}),
-            ("cameras.policy.can_view", {"return_value": True}),
-            ("cameras.policy.can_see_events", {"return_value": True}),
-            ("cameras.policy.can_see_moment", {"return_value": True}),
-        ):
-            p = patch(target, **kw)
+                self.live -= 1
+            raise
+
+    def __enter__(self):
+        self._patch.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._patch.stop()
+
+
+BURST_SITES = [{"host": "10.9.0.1", "api_key": "k1", "name": "North"},
+               {"host": "10.9.0.2", "api_key": "k2", "name": "South"}]
+
+
+# Sessions in a signed cookie: the test database is SQLite's shared
+# in-memory cache, which locks whole tables under a burst of threads.
+@override_settings(SESSION_ENGINE="django.contrib.sessions.backends.signed_cookies",
+                   **protect_settings(BURST_SITES))
+class ThreadBurstTests(TransactionTestCase):
+    """A burst of page, still and pop-up requests never answers 500 (#118).
+
+    The cameras container has a 128 pid limit shared by the server's request
+    threads and every thread the app starts. b20 started threads per request
+    (go2rtc registration pools, Protect refresh pools, live still fetches),
+    so the on-device stress run ran out and pages answered 500 ("can't start
+    new thread"). The app's own threads must stay inside a fixed budget, and
+    a request that can't get a thread must still be served.
+    """
+    CAP = 24          # app threads, well under the 128 pid limit
+    REQUESTS = 48
+    CAMS = 3          # per site
+
+    def setUp(self):
+        import time
+        from cameras import frames, views
+        clear_cache()
+        frames.clear()
+        self.addCleanup(frames.clear)
+        self.addCleanup(clear_cache)
+        self.jpeg = _checker_jpeg(320, 240)
+
+        def listing(method, url, **kw):
+            host = url.split("/")[2]
+            time.sleep(0.05)
+            return _make_mock_response([
+                {"id": f"{host}-c{n}", "name": f"Cam {n}", "type": "UVC G4 Bullet",
+                 "featureFlags": {}} for n in range(self.CAMS)])
+
+        def rtsps(host, api_key, cid):
+            time.sleep(0.05)
+            return {"high": f"rtsps://{host}:7441/{cid}", "low": f"rtsps://{host}:7441/{cid}_low"}
+
+        def fetch_live(key):
+            time.sleep(0.1)
+            return self.jpeg
+
+        def put(go2rtc_url, name, srcs, **kw):
+            time.sleep(0.02)
+
+        import urllib.error
+        # App state is a database table in tests; SQLite's shared in-memory
+        # cache locks it under a burst of threads, which production's
+        # broker-backed state doesn't. Defaults are what a fresh install has.
+        for p in (patch("cameras.policy.is_admin", return_value=True),
+                  patch("cameras.state.get", side_effect=lambda key, default=None: default),
+                  patch("cameras.config.remember_detections"),
+                  patch("cameras.protect_api._request", side_effect=listing),
+                  patch("cameras.protect_api._get_rtsps_url", side_effect=rtsps),
+                  patch("cameras.protect_api._is_ptz_camera", return_value=False),
+                  patch("cameras.protect_api._get_talkback", return_value=None),
+                  patch("cameras.views._fetch_live", side_effect=fetch_live),
+                  patch("cameras.views._put_stream", side_effect=put),
+                  patch("cameras.views.urllib.request.urlopen",
+                        side_effect=urllib.error.URLError("no go2rtc")),
+                  patch("cameras.frames._ensure_warmer"),
+                  patch("cameras.frames.LIVE_FRESH", 0),  # every hit refreshes in the background
+                  patch.dict(views._wanted, {}, clear=True)):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_parallel_cold_requests_fetch_and_convert_once(self):
-        from django.test import RequestFactory
-        factory = RequestFactory()
-        before = frames_mod.stats["conversions"]
-        go = threading.Barrier(self.N)
-        results = []
+    def _urls(self):
+        cams = [f"{site['host']}-c{n}" for site in BURST_SITES for n in range(self.CAMS)]
+        widths = (160, 240, 320, 480, 640, 800, 960, 1280)
+        urls = []
+        for i in range(self.REQUESTS):
+            kind = i % 4
+            cam = cams[i % len(cams)]
+            if kind == 0:
+                urls.append("/cameras/")
+            elif kind == 1:
+                urls.append(f"/cameras/popup/{cam}/")
+            else:
+                urls.append(f"/cameras/snapshot/{cam}/?w={widths[i % len(widths)]}")
+        return urls
 
-        def ask():
-            request = factory.get("/cameras/snapshot/pub/?live=blur")
-            go.wait(5)
-            resp = views_mod.snapshot(request, "pub")
-            with self.lock:
-                results.append((resp.status_code, resp.get("X-Poster"), resp.content))
-        threads = [threading.Thread(target=ask) for _ in range(self.N)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(15)
-        self.assertEqual(len(results), self.N)
-        self.assertEqual({r[:2] for r in results}, {(200, "ok")})
-        self.assertEqual(len({r[2] for r in results}), 1)
-        self.assertEqual(self.fetches, [("pub", 640)])
-        self.assertEqual(frames_mod.stats["conversions"] - before, 1)
+    def _burst(self, cap):
+        import threading
+        from django.db import connection
+        statuses = {}
+        start = threading.Barrier(self.REQUESTS)
 
-    def test_fallback_popup_and_warmer_overlap_fetch_and_convert_once(self):
-        """The Cameras page fallback, a doorbell pop-up and the warmer all ask
-        for the same cold still at once (PR #122 review 2, item 2): still one
-        Protect fetch and one conversion, and every fallback gets the blur."""
-        from django.test import RequestFactory
-        factory = RequestFactory()
-        before = frames_mod.stats["conversions"]
-        go = threading.Barrier(self.N)
-        results, popups = [], []
+        def one(i, url):
+            try:
+                start.wait(10)
+                statuses[i] = (url, Client().get(url).status_code)
+            except BaseException as err:  # an exception escaping a view is a 500
+                statuses[i] = (url, f"{type(err).__name__}: {err}")
+            finally:
+                connection.close()
 
-        def fallback():
-            request = factory.get("/cameras/snapshot/pub/?live=blur")
-            go.wait(5)
-            resp = views_mod.snapshot(request, "pub")
-            with self.lock:
-                results.append((resp.status_code, resp.get("X-Poster"), resp.content))
+        with _ThreadBudget(cap) as budget:
+            threads = [threading.Thread(target=one, args=(i, url), name=f"burst-{i}", daemon=True)
+                       for i, url in enumerate(self._urls())]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+            # A second wave on warm (and, with LIVE_FRESH 0, stale) stills
+            # runs the background refreshes too.
+            start.reset()
+            threads = [threading.Thread(target=one, args=(i, url),
+                                        name=f"burst-{i}", daemon=True)
+                       for i, url in enumerate(self._urls())]
+            first = dict(statuses)
+            statuses.clear()
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+            self.assertFalse(any(t.is_alive() for t in threads), "a request hung")
+        bad = [r for r in list(first.values()) + list(statuses.values()) if r[1] not in (200, 204)]
+        return budget, bad, len(first) + len(statuses)
 
-        def popup():
-            go.wait(5)
-            got = views_mod._cached_poster("pub")
-            with self.lock:
-                popups.append(got)
+    def test_burst_stays_inside_the_thread_budget(self):
+        budget, bad, served = self._burst(self.CAP)
+        self.assertEqual(served, 2 * self.REQUESTS)
+        self.assertEqual(bad, [], f"requests that weren't 200/204: {bad[:5]}")
+        self.assertLessEqual(budget.peak, self.CAP)
+        self.assertEqual(budget.refused, 0, "the app asked for more threads than its budget")
 
-        def warmer():
-            go.wait(5)
-            frames_mod.live_warm(("pub", views_mod.POSTER_W), views_mod._fetch_live)
-        kinds = [fallback, popup, warmer, fallback, popup, warmer, fallback, fallback]
-        self.assertEqual(len(kinds), self.N)
-        threads = [threading.Thread(target=k) for k in kinds]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(15)
-        self.assertEqual(len(results), 4)
-        self.assertEqual({r[:2] for r in results}, {(200, "ok")})
-        self.assertEqual(len({r[2] for r in results}), 1)
-        self.assertEqual(popups, [None, None])  # cold: black, never waits
-        # A pop-up after the fetch gets the same blur, without converting again.
-        self.assertEqual(views_mod._cached_poster("pub"),
-                         "data:image/jpeg;base64," + __import__("base64").b64encode(results[0][2]).decode())
-        self.assertEqual(self.fetches, [("pub", 640)])
-        self.assertEqual(frames_mod.stats["conversions"] - before, 1)
+    def test_no_thread_to_spare_still_serves_every_request(self):
+        # The pid limit is already reached (say by request threads): every
+        # thread the app tries to start fails, and every request still works.
+        # Fresh pools, so threads earlier tests left in the shared ones
+        # don't do the work.
+        from cameras.pool import Pool
+        for name, size in (("views._PUT_POOL", 4), ("protect_api._REFRESHER", 1),
+                           ("protect_api._SITE_POOL", 2), ("protect_api._CALL_POOL", 4)):
+            p = patch(f"cameras.{name}", Pool(size, thread_name_prefix="fresh"), create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        budget, bad, served = self._burst(0)
+        self.assertEqual(served, 2 * self.REQUESTS)
+        # No thread for the Protect refresh, and a request never fetches
+        # itself (review of 3a3e809, item 2): a pop-up for a camera nobody
+        # has listed yet is unavailable (404), never an error.
+        bad = [r for r in bad if not (r[1] == 404 and "/popup/" in r[0])]
+        self.assertEqual(bad, [], f"requests that weren't 200/204: {bad[:5]}")
+        self.assertGreater(budget.refused, 0)  # the app did try, and coped
+
+    def test_no_thread_to_spare_cached_cameras_still_open(self):
+        # The accepted 404 is only for a camera that isn't cached: once the
+        # cameras are listed, every pop-up, page and still answers 200/204
+        # even with no thread to spare (review of 2407c63).
+        from cameras.pool import Pool
+        from cameras.protect_api import get_protect_cameras
+        self.assertTrue(all(s["ok"] for s in get_protect_cameras()))  # listed, on the normal pools
+        for name, size in (("views._PUT_POOL", 4), ("protect_api._REFRESHER", 1),
+                           ("protect_api._SITE_POOL", 2), ("protect_api._CALL_POOL", 4)):
+            p = patch(f"cameras.{name}", Pool(size, thread_name_prefix="fresh"), create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        budget, bad, served = self._burst(0)
+        self.assertEqual(served, 2 * self.REQUESTS)
+        self.assertEqual(bad, [], f"requests that weren't 200/204: {bad[:5]}")
 
 
-class LiveCacheBoundsTests(SimpleTestCase):
-    """One fetch and one conversion per still however many ask, and every
-    queue and cache is bounded (#118)."""
+class PoolTests(SimpleTestCase):
+    """The shared pool's bounds and its no-thread fallback (#118)."""
+
+    def test_never_more_than_max_workers(self):
+        import threading
+        import time
+        from cameras.pool import Pool
+        running, peak, lock = [0], [0], threading.Lock()
+
+        def work(i):
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            time.sleep(0.01)
+            with lock:
+                running[0] -= 1
+            return i
+
+        with Pool(3, thread_name_prefix="pool-test") as pool:
+            self.assertEqual(pool.map(work, range(30)), list(range(30)))
+            self.assertLessEqual(pool.thread_count(), 3)
+        self.assertLessEqual(peak[0], 3)
+
+    def test_runs_inline_when_no_thread_starts(self):
+        import threading
+        from cameras.pool import Pool
+        ran_in = []
+        with _ThreadBudget(0) as budget, Pool(4, thread_name_prefix="pool-test") as pool:
+            out = pool.map(lambda i: ran_in.append(threading.current_thread()) or i * 2, range(5))
+        self.assertEqual(out, [0, 2, 4, 6, 8])
+        self.assertEqual(set(ran_in), {threading.current_thread()})
+        self.assertEqual(pool.inline, 5)
+        self.assertGreater(budget.refused, 0)
+
+    def test_work_runs_once_when_only_some_threads_start(self):
+        # One worker starts, the rest are refused: work queues for that
+        # worker and nothing runs twice.
+        from cameras.pool import Pool
+        calls = []
+        cap = _ThreadBudget(0).live + 1
+        with _ThreadBudget(cap), Pool(4, thread_name_prefix="pool-test") as pool:
+            out = pool.map(lambda i: calls.append(i) or i, range(10))
+        self.assertEqual(out, list(range(10)))
+        self.assertEqual(sorted(calls), list(range(10)))
+
+    def test_errors_reach_the_caller(self):
+        from cameras.pool import Pool
+
+        def boom():
+            raise ValueError("x")
+        with Pool(2, thread_name_prefix="pool-test") as pool:
+            with self.assertRaises(ValueError):
+                pool.submit(boom).result()
+
+
+class LiveFetcherPoolTests(SimpleTestCase):
+    """Background still refreshes run on LIVE_FETCHERS threads, not one per key (#118)."""
 
     def setUp(self):
         frames_mod.clear()
         self.addCleanup(frames_mod.clear)
-        p = patch("cameras.frames._ensure_warmer")
-        p.start()
-        self.addCleanup(p.stop)
-        self.source = _checker_jpeg()
+        warmer = patch("cameras.frames._ensure_warmer")
+        warmer.start()
+        self.addCleanup(warmer.stop)
 
-    def _wait_idle(self):
-        for _ in range(250):
+    def _idle(self):
+        for _ in range(500):
             with frames_mod._live_lock:
                 if not frames_mod._live_busy:
                     return
-            time.sleep(0.02)
-        self.fail("fetches never finished")
+            time.sleep(0.01)
+        self.fail("refreshes never finished")
 
-    def test_parallel_requests_fetch_and_convert_once(self):
+    def test_many_stale_keys_use_the_fixed_fetchers(self):
         import threading
         gate = threading.Event()
-        fetches, conversions = [], []
+        names = set()
 
         def fetch(key):
-            fetches.append(key)
+            names.add(threading.current_thread().name)
             gate.wait(5)
-            return self.source
+            return b"jpg"
 
-        def make(data):
-            conversions.append(1)
-            time.sleep(0.1)
-            return frames_mod.blurred(data)
-
-        key = ("cam1", 640)
-        results = []
-
-        def ask():
-            still = frames_mod.live_fetch(key, fetch, wait=3)
-            results.append((still is self.source,
-                            frames_mod.live_derive(key, 'blur', make, wait=2)[1]))
-        threads = [threading.Thread(target=ask) for _ in range(8)]
-        for t in threads:
-            t.start()
+        now = time.monotonic()
+        keys = [(f"cam{i % 3}", 160 + 40 * i) for i in range(frames_mod.LIVE_MAX_PENDING)]
+        with frames_mod._live_lock:
+            for key in keys:
+                frames_mod._live[key] = [now - frames_mod.LIVE_FRESH - 1, b"old", now]
+        for key in keys:
+            self.assertEqual(frames_mod.live_get(key, fetch), b"old")
         time.sleep(0.1)
+        fetchers = [t for t in threading.enumerate() if t.name == "live-fetcher"]
+        self.assertLessEqual(len(fetchers), frames_mod.LIVE_FETCHERS)
         gate.set()
-        for t in threads:
-            t.join(10)
-        self.assertEqual(fetches, [key])
-        self.assertEqual(len(conversions), 1)
-        self.assertEqual(results, [(True, 'ok')] * 8)
+        self._idle()
+        self.assertEqual(names, {"live-fetcher"})
+        self.assertTrue(all(frames_mod.live_peek(k) == b"jpg" for k in keys))
 
-    def test_admission_limits(self):
+    def test_overflow_is_dropped_and_a_later_ask_queues_it(self):
         import threading
         gate = threading.Event()
-        self.addCleanup(gate.set)
+        fetched = []
 
-        def hang(key):
-            gate.wait(10)
-            return None
-        for i in range(frames_mod.LIVE_MAX_PENDING):
-            self.assertIsNone(frames_mod.live_fetch((f"c{i}", 640), hang))
-        with self.assertRaises(frames_mod.Busy):
-            frames_mod.live_fetch(("one-more", 640), hang)
-        # Joining a pending key is fine, but only so many may wait.
-        frames_mod._waiters = frames_mod.LIVE_MAX_WAITERS
+        def fetch(key):
+            gate.wait(5)
+            fetched.append(key)
+            return b"new"
+
+        now = time.monotonic()
+        keys = [("cam", 160 + i) for i in range(frames_mod.LIVE_MAX_PENDING + 1)]
+        with frames_mod._live_lock:
+            for key in keys:
+                frames_mod._live[key] = [now - frames_mod.LIVE_FRESH - 1, b"old", now]
+        for key in keys:
+            frames_mod.live_get(key, fetch)
+        with frames_mod._live_lock:
+            self.assertNotIn(keys[-1], frames_mod._live_busy)
+            self.assertEqual(len(frames_mod._live_busy), frames_mod.LIVE_MAX_PENDING)
+        gate.set()
+        self._idle()
+        self.assertNotIn(keys[-1], fetched)
+        with frames_mod._live_lock:
+            frames_mod._live[keys[-1]][0] = time.monotonic() - frames_mod.LIVE_FRESH - 1
+        frames_mod.live_get(keys[-1], fetch)
+        self._idle()
+        self.assertIn(keys[-1], fetched)
+
+    def test_clear_forgets_queued_refreshes(self):
+        import threading
+        gate = threading.Event()
+        fetched = []
+
+        def fetch(key):
+            gate.wait(5)
+            fetched.append(key)
+            return b"new"
+
+        now = time.monotonic()
+        keys = [("cam", 160 + i) for i in range(6)]
+        with frames_mod._live_lock:
+            for key in keys:
+                frames_mod._live[key] = [now - frames_mod.LIVE_FRESH - 1, b"old", now]
+        for key in keys:
+            frames_mod.live_get(key, fetch)
+        time.sleep(0.1)  # the fetchers hold the first LIVE_FETCHERS keys
+        frames_mod.clear()
+        with frames_mod._live_lock:
+            self.assertEqual(len(frames_mod._fetch_queue), 0)
+        gate.set()
+        self._idle()
+        self.assertLessEqual(len(fetched), frames_mod.LIVE_FETCHERS)
+
+    def test_no_fetcher_thread_forgets_the_queue(self):
+        now = time.monotonic()
+        key = ("cam", 160)
+        with frames_mod._live_lock:
+            frames_mod._live[key] = [now - frames_mod.LIVE_FRESH - 1, b"old", now]
+            fetchers, frames_mod._fetchers[:] = list(frames_mod._fetchers), []
         try:
-            with self.assertRaises(frames_mod.Busy):
-                frames_mod.live_fetch(("c0", 640), hang, wait=1)
+            with _ThreadBudget(0):
+                self.assertEqual(frames_mod.live_get(key, lambda k: b"new"), b"old")
+            with frames_mod._live_lock:
+                self.assertNotIn(key, frames_mod._live_busy)
+                self.assertEqual(len(frames_mod._fetch_queue), 0)
         finally:
-            frames_mod._waiters = 0
-        self.assertGreaterEqual(frames_mod.stats["refused"], 2)
-        gate.set()
-        self._wait_idle()
-
-    def test_slow_fetch_times_out_as_busy(self):
-        import threading
-        gate = threading.Event()
-        self.addCleanup(gate.set)
-        with self.assertRaises(frames_mod.Busy):
-            frames_mod.live_fetch(("c", 640), lambda k: gate.wait(5) and None, wait=0.05)
-        gate.set()
-        self._wait_idle()
-
-    def test_failure_backs_off(self):
-        calls = []
-
-        def fail(key):
-            calls.append(key)
-            return None
-        self.assertIsNone(frames_mod.live_get(("c", 640), fail))
-        with self.assertRaises(frames_mod.Busy):
-            frames_mod.live_get(("c", 640), fail)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(frames_mod.live_state()["backoff"], ["c:640"])
-        # The harness's prime ignores a backoff.
-        self.assertIsNone(frames_mod.live_refresh(("c", 640), fail, wait=2))
-        self.assertEqual(len(calls), 2)
-
-    def test_a_fetch_from_before_a_clear_is_not_published(self):
-        import threading
-        gate = threading.Event()
-
-        def fetch(key):
-            gate.wait(5)
-            return self.source
-        self.assertIsNone(frames_mod.live_fetch(("c", 640), fetch))
-        frames_mod.live_clear()
-        gate.set()
-        self._wait_idle()
-        self.assertIsNone(frames_mod.live_peek(("c", 640)))
-
-    def test_a_conversion_from_before_a_refresh_is_not_published(self):
-        key = ("c", 640)
-        frames_mod._live[key] = [time.monotonic(), self.source, 0, time.time()]
-        newer = _checker_jpeg(sq=20)
-
-        def make(data):
-            frames_mod._refresh(key, lambda k: newer)  # refreshed mid-conversion
-            return b"old blur"
-        self.assertEqual(frames_mod.live_derive(key, 'blur', make), (None, 'busy'))
-        self.assertNotIn((key, 'blur'), frames_mod._derived)
-        self.assertNotEqual(frames_mod.live_derived(key, 'blur', lambda d: b"new"), b"old blur")
-
-    def test_waiters_on_a_fetch_from_before_a_clear_get_nothing(self):
-        import threading
-        gate, started = threading.Event(), threading.Event()
-
-        def fetch(key):
-            started.set()
-            gate.wait(5)
-            return self.source
-        got = []
-        waiter = threading.Thread(target=lambda: got.append(
-            frames_mod.live_fetch(("c", 640), fetch, wait=5)))
-        waiter.start()
-        self.assertTrue(started.wait(5))
-        frames_mod.live_clear()
-        gate.set()
-        waiter.join(5)
-        self.assertEqual(got, [None])
-        self.assertIsNone(frames_mod.live_peek(("c", 640)))
-        self.assertEqual(frames_mod.live_state()["backoff"], [])
-
-    def test_an_oversized_still_is_a_failed_fetch(self):
-        big = b"\xff\xd8\xff" + b"x" * frames_mod.LIVE_MAX_STILL
-        self.assertIsNone(frames_mod.live_get(("c", 640), lambda k: big))
-        self.assertNotIn(("c", 640), frames_mod._live)
-        self.assertEqual(frames_mod.live_state()["backoff"], ["c:640"])
-
-    def test_backoff_is_bounded_and_pruned(self):
-        for i in range(frames_mod.BACKOFF_MAX + 50):
-            frames_mod.live_get((f"f{i}", 640), lambda k: None)
-        self.assertLessEqual(len(frames_mod._backoff), frames_mod.BACKOFF_MAX)
-        # The newest are kept; expired ones go on the next insert or warm pass.
-        self.assertIn((f"f{frames_mod.BACKOFF_MAX + 49}", 640), frames_mod._backoff)
-        later = time.monotonic() + frames_mod.LIVE_BACKOFF + 1
-        with frames_mod._live_lock:
-            frames_mod._prune_backoff(later)
-        self.assertEqual(len(frames_mod._backoff), 0)
-        clock = MagicMock(monotonic=lambda: later, sleep=MagicMock(side_effect=[None, StopIteration]))
-        with frames_mod._live_lock:
-            frames_mod._backoff[("x", 640)] = later - 1
-        with patch("cameras.frames.time", clock):
-            with self.assertRaises(StopIteration):
-                frames_mod._warm_loop(lambda key: None)
-        self.assertEqual(len(frames_mod._backoff), 0)
-
-    def test_still_cache_is_bounded(self):
-        big = b"x" * (1024 * 1024)
-        now = time.monotonic()
-        for i in range(12):
             with frames_mod._live_lock:
-                frames_mod._publish((f"c{i}", 640), big, now + i)
-        self.assertLessEqual(sum(len(e[1]) for e in frames_mod._live.values()), frames_mod.LIVE_MAX_BYTES)
-        self.assertIn(("c11", 640), frames_mod._live)
-        for i in range(frames_mod.LIVE_MAX_ENTRIES + 5):
-            with frames_mod._live_lock:
-                frames_mod._publish((f"d{i}", 640), b"s", now + 100 + i)
-        self.assertLessEqual(len(frames_mod._live), frames_mod.LIVE_MAX_ENTRIES)
-        self.assertIn((f"d{frames_mod.LIVE_MAX_ENTRIES + 4}", 640), frames_mod._live)
-
-    def test_derived_and_negative_caches_are_bounded(self):
-        now = time.monotonic()
-        for i in range(frames_mod.DERIVED_MAX_ENTRIES + 10):
-            frames_mod._live[(f"c{i}", 640)] = [now, bytes(bytearray(b"s")), 0, time.time()]
-            frames_mod.live_derive((f"c{i}", 640), 'blur', lambda d: b"b")
-        self.assertEqual(len(frames_mod._derived), frames_mod.DERIVED_MAX_ENTRIES)
-        for i in range(frames_mod.NEGATIVE_MAX + 10):
-            frames_mod._live[(f"n{i}", 640)] = [now, bytes(bytearray(b"s")), 0, time.time()]
-            frames_mod.live_derive((f"n{i}", 640), 'blur', lambda d: None)
-        self.assertEqual(len(frames_mod._negative), frames_mod.NEGATIVE_MAX)
-
-    def test_a_real_blur_fits_the_output_cap(self):
-        for still in (self.source, _checker_jpeg(1920, 1080, 40), _checker_jpeg(1080, 1920, 20)):
-            self.assertLessEqual(len(frames_mod.blurred(still)), frames_mod.DERIVED_MAX_BYTES)
-
-    def test_decode_slots_are_released(self):
-        key = ("c", 640)
-        frames_mod._live[key] = [time.monotonic(), self.source, 0, time.time()]
-        frames_mod.live_derive(key, 'blur', frames_mod.blurred)
-        frames_mod.live_reset_derived()
-        frames_mod.live_derive(key, 'blur', lambda d: (_ for _ in ()).throw(OSError("x")))
-        for _ in range(frames_mod.DECODE_SLOTS):
-            self.assertTrue(frames_mod._decode_slots.acquire(blocking=False))
-        for _ in range(frames_mod.DECODE_SLOTS):
-            frames_mod._decode_slots.release()
-        self.assertEqual(frames_mod._deriving, {})
-        self.assertEqual(frames_mod._decoding, 0)
+                frames_mod._fetchers[:] = fetchers + frames_mod._fetchers
 
 
-class TrialTests(TestCase):
-    """The #118 A/B's credentials (b20 only): the app holds no hub secret,
-    a load id loads one page of its arm and sends one report, and only the
-    harness's control token reaches the cache operations."""
+@override_settings(**protect_settings(BURST_SITES))
+class ProtectSingleFlightTests(SimpleTestCase):
+    """Concurrent cold page loads refresh the camera list once (#118)."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
-        for p in (patch.dict(os.environ, {"BDH_DATA_DIR": self.tmp}),
-                  patch("cameras.policy.is_admin", return_value=True),
-                  patch("cameras.views.get_protect_cameras", return_value=GUEST_SITES),
-                  patch("cameras.protect_api.get_protect_cameras", return_value=GUEST_SITES),
-                  patch("cameras.config.protect_sites", return_value=[{"host": "10.0.0.1", "api_key": "k"}]),
-                  patch("cameras.views._register_streams_with_go2rtc"),
-                  patch("cameras.frames._ensure_warmer")):
+        clear_cache()
+        self.addCleanup(clear_cache)
+        remember = patch("cameras.protect_api.config.remember_detections")
+        remember.start()
+        self.addCleanup(remember.stop)
+
+    def _parallel(self, n, fetch):
+        import threading
+        out = []
+        ready = threading.Barrier(n)
+
+        def load():
+            ready.wait(5)
+            out.append(get_protect_cameras())
+        with patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch) as m:
+            threads = [threading.Thread(target=load) for _ in range(n)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+        return m, out
+
+    def test_cold_burst_fetches_each_site_once(self):
+        def fetch(host, api_key, name):
+            time.sleep(0.1)
+            return [{"name": "A", "stream_name": f"{host}_a", "camera_id": f"{host}-a"}], True
+        m, out = self._parallel(10, fetch)
+        self.assertEqual(sorted(c.args[0] for c in m.call_args_list), ["10.9.0.1", "10.9.0.2"])
+        self.assertEqual(len(out), 10)
+        self.assertTrue(all([s["ok"] for s in r] == [True, True] for r in out))
+
+    def test_waiters_share_a_failed_refresh(self):
+        # A failed site isn't cached; callers that waited on the refresh
+        # take its answer rather than each retrying for a timeout.
+        def fetch(host, api_key, name):
+            time.sleep(0.1)
+            return None, False
+        m, out = self._parallel(8, fetch)
+        self.assertEqual(m.call_count, 2)
+        self.assertTrue(all([s["ok"] for s in r] == [False, False] for r in out))
+        # A later load (no refresh in flight) does try again.
+        with patch("cameras.protect_api._fetch_cameras_from_site_ex", return_value=(None, False)) as again:
+            get_protect_cameras()
+        self.assertEqual(again.call_count, 2)
+
+
+@override_settings(**protect_settings(BURST_SITES))
+class ProtectDeadlineAndPublishTests(SimpleTestCase):
+    """One deadline per caller, single flight under bad timing, and one place
+    that publishes a refresh (review of 8fd068a, items 2-4)."""
+
+    def setUp(self):
+        from cameras import protect_api
+        self.protect_api = protect_api
+        clear_cache()
+        self.addCleanup(clear_cache)
+        self.remember = self._patch("cameras.protect_api.config.remember_detections")
+        self.release = __import__("threading").Event()
+        self.addCleanup(self._idle)
+        self.addCleanup(self.release.set)
+
+    def _patch(self, *args, **kwargs):
+        # Not patch.stopall: that also stops the module's protect_sites patch.
+        p = patch(*args, **kwargs)
+        started = p.start()
+        self.addCleanup(p.stop)
+        return started
+
+    def _idle(self):
+        import threading
+        # Time-based: the tests patch nothing in time, but keep it like the others.
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            if self.protect_api._flight is None:
+                threading.Event().wait(0.05)  # an inline refresh's site fetch, released
+                return
+            threading.Event().wait(0.01)
+        self.fail("the Protect refresh never finished")
+
+    @staticmethod
+    def _cams(host):
+        return [{"name": "A", "stream_name": f"{host}_a", "camera_id": f"{host}-a",
+                 "detections": {"supported": ["person"], "enabled": ["person"]}}]
+
+    def test_no_refresh_thread_no_protect_io_in_the_request(self):
+        # Review of 3a3e809, item 2: a requests timeout is per read, so a
+        # request never fetches from Protect itself. With no thread for the
+        # refresh (nor for the site fetches), it answers at once from the
+        # cache: what's cached is ok, the rest unavailable.
+        import threading
+        from django.core.cache import cache
+        from cameras.pool import Pool
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        cache.set(f"{CACHE_KEY_PREFIX}10.9.0.2", self._cams("10.9.0.2"), 60)
+        fetched_on = []
+
+        def fetch(host, api_key, name):
+            fetched_on.append(threading.current_thread().name)
+            return self._cams(host), True
+
+        no_thread = Pool(1, thread_name_prefix="none")
+        no_thread.try_submit = lambda *a, **k: None
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        self._patch("cameras.protect_api.REFRESH_WAIT", 5.0)
+        self._patch("cameras.protect_api._SITE_POOL", no_thread)
+        with patch("cameras.protect_api._REFRESHER", MagicMock(**{"try_submit.return_value": None})):
+            sites = get_protect_cameras()
+        self.assertNotIn(threading.current_thread().name, fetched_on,
+                         "the request fetched from Protect in its own thread")
+        self.assertEqual(fetched_on, [])
+        self.assertEqual([s["ok"] for s in sites], [False, True])
+        self.assertIsNone(self.protect_api._flight)
+
+    def test_a_cache_hit_doesnt_wait_for_a_publish(self):
+        # Review of 2407c63, item 1: a refresh publishes its detections over
+        # the broker. A request whose cameras are cached answers within its
+        # budget however long that takes.
+        import threading
+        from django.core.cache import cache
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        in_broker, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def remember(nvr_id, cameras):
+            in_broker.set()
+            go.wait(10)
+
+        self.remember.side_effect = remember
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex",
+                    side_effect=lambda host, k, n: (self._cams(host), True))
+        self._patch("cameras.protect_api.REFRESH_WAIT", 0.15)
+        first = threading.Thread(target=get_protect_cameras, name="caller-first")
+        first.start()
+        self.assertTrue(in_broker.wait(5), "the refresh never published")
+        for host in ("10.9.0.1", "10.9.0.2"):  # the cache is written before the detections
+            self.assertIsNotNone(cache.get(f"{CACHE_KEY_PREFIX}{host}"))
+        out, done = {}, threading.Event()
+
+        def hit():
+            out["sites"] = get_protect_cameras()
+            done.set()
+
+        reader = threading.Thread(target=hit, name="caller-hit")
+        reader.start()
+        answered = done.wait(5)  # the publish stays paused until after this
+        go.set()
+        reader.join(5)
+        first.join(5)
+        self.assertTrue(answered, "a cache hit waited for the refresh's broker write")
+        self.assertEqual([s["ok"] for s in out["sites"]], [True, True])
+
+    def test_an_nvr_list_read_before_a_change_doesnt_refill_the_cache(self):
+        # Review of 3a3e809, item 3: a caller reads the NVR list, pauses
+        # before its refresh starts; the API key changes and the cache is
+        # cleared. Nothing it fetches with the old key may be cached.
+        import threading
+        from cameras import protect_api
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        real_cache = protect_api.django_cache
+        paused, go = threading.Event(), threading.Event()
+        key = ["old-key"]
+        base = _sites_from_test_settings()
+
+        class PausingCache:
+            def get(self, k, *a, **kw):
+                if threading.current_thread().name == "caller-old" and not paused.is_set():
+                    paused.set()
+                    go.wait(5)
+                return real_cache.get(k, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_cache, name)
+
+        def fetch(host, api_key, name):
+            return [dict(c, camera_id=f"{host}-{api_key}") for c in self._cams(host)], True
+
+        self._patch("cameras.config.protect_sites",
+                    side_effect=lambda: [dict(s, api_key=key[0]) for s in base])
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        self._patch("cameras.protect_api.django_cache", PausingCache())
+        caller = threading.Thread(target=get_protect_cameras, name="caller-old")
+        caller.start()
+        self.assertTrue(paused.wait(5))
+        key[0] = "new-key"
+        clear_cache()
+        go.set()
+        caller.join(5)
+        self.assertFalse(caller.is_alive())
+        self._idle()
+        for host in ("10.9.0.1", "10.9.0.2"):
+            cached = real_cache.get(f"{CACHE_KEY_PREFIX}{host}") or []
+            self.assertNotIn(f"{host}-old-key", [c["camera_id"] for c in cached],
+                             f"{host}: the old NVR list refilled the cache")
+
+    def test_failure_that_starts_during_the_scan_answers_the_caller(self):
+        # B reads "nothing in flight", then stalls in its cache scan while A
+        # starts a refresh that fails. B takes that failure rather than fetch
+        # again; C, arriving after, does try again.
+        import threading
+        from cameras import protect_api
+        calls = []
+        stalled, a_done = threading.Event(), threading.Event()
+        real_cache = protect_api.django_cache
+        held = []
+
+        class StallingCache:
+            def get(self, key, *a, **kw):
+                if threading.current_thread().name == "caller-B" and not held:
+                    held.append(key)
+                    stalled.set()
+                    a_done.wait(5)
+                return real_cache.get(key, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_cache, name)
+
+        def fetch(host, api_key, name):
+            calls.append(host)
+            return None, False
+
+        out = {}
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        self._patch("cameras.protect_api.django_cache", StallingCache())
+        b = threading.Thread(target=lambda: out.setdefault("B", get_protect_cameras()), name="caller-B")
+        b.start()
+        self.assertTrue(stalled.wait(5))
+        self.assertIsNone(protect_api._flight)  # B arrived with nothing in flight
+        out["A"] = get_protect_cameras()
+        a_done.set()
+        b.join(5)
+        self.assertEqual(sorted(calls), ["10.9.0.1", "10.9.0.2"],
+                         "B's scan overlapped A's failed refresh: it must take that answer")
+        self.assertEqual([s["ok"] for s in out["B"]], [False, False])
+        calls.clear()
+        get_protect_cameras()
+        self.assertEqual(sorted(calls), ["10.9.0.1", "10.9.0.2"])
+
+    def test_refresh_publishes_detections_after_its_caller_gave_up(self):
+        import threading
+        self._patch("cameras.protect_api.REFRESH_WAIT", 0.2)
+        fetched = threading.Event()
+
+        def fetch(host, api_key, name):
+            time.sleep(0.5)
+            fetched.set()
+            return self._cams(host), True
+
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        sites = get_protect_cameras()
+        self.assertEqual([s["ok"] for s in sites], [False, False])  # it gave up waiting
+        self._idle()
+        self.assertEqual(sorted(c.args[1][0]["camera_id"] for c in self.remember.call_args_list),
+                         ["10.9.0.1-a", "10.9.0.2-a"], "the refresh dropped the detections")
+        self.assertEqual([s["ok"] for s in get_protect_cameras()], [True, True])  # and cached them
+
+    def test_cleared_cache_isnt_refilled_by_an_old_refresh(self):
+        # The refresh passes its "still current" check, pauses, and
+        # clear_cache() runs before it writes: the cache stays clear.
+        import threading
+        from cameras import protect_api
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        real_cache = protect_api.django_cache
+        in_set, go = threading.Event(), threading.Event()
+
+        class PausingCache:
+            def set(self, *a, **kw):
+                if threading.current_thread().name.startswith("protect-") and not in_set.is_set():
+                    in_set.set()
+                    go.wait(5)
+                return real_cache.set(*a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_cache, name)
+
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex",
+                    side_effect=lambda host, k, n: (self._cams(host), True))
+        self._patch("cameras.protect_api.django_cache", PausingCache())
+        caller = threading.Thread(target=get_protect_cameras)
+        caller.start()
+        self.assertTrue(in_set.wait(5))
+        cleared = threading.Thread(target=clear_cache)
+        cleared.start()
+        time.sleep(0.1)  # clear_cache has run, or is waiting for the publish
+        go.set()
+        cleared.join(5)
+        caller.join(5)
+        self.assertFalse(cleared.is_alive())
+        for host in ("10.9.0.1", "10.9.0.2"):
+            self.assertIsNone(real_cache.get(f"{CACHE_KEY_PREFIX}{host}"), f"{host} refilled after the clear")
+
+
+class SitesCacheTests(SimpleTestCase):
+    """An NVR list read across a change isn't cached (review of 3a3e809, item 3)."""
+
+    def test_a_read_that_overlaps_forget_sites_isnt_stored(self):
+        import threading
+        from cameras import config
+        reading, go = threading.Event(), threading.Event()
+
+        def nvrs():
+            reading.set()
+            go.wait(5)
+            return [{"id": "1", "host": "10.9.0.1", "name": "Old"}]
+
+        config.forget_sites()
+        self.addCleanup(config.forget_sites)
+        with patch("cameras.config.nvrs", side_effect=nvrs), \
+                patch("bdh_sdk.secrets.get", return_value="key"):
+            t = threading.Thread(target=_real_protect_sites)
+            t.start()
+            self.assertTrue(reading.wait(5))
+            config.forget_sites()  # the NVRs changed while it read them
+            go.set()
+            t.join(5)
+        self.assertIsNone(config._sites_cache, "an old NVR list was cached after forget_sites()")
+
+
+class TrialCleanupTests(SimpleTestCase):
+    """b21 removes what b20's blur trial left in the data dir (#118)."""
+
+    def test_trial_files_are_removed_and_nothing_else(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from cameras.apps import remove_trial_files
+        with tempfile.TemporaryDirectory() as d:
+            names = ["cameras-trial.json", "cameras-trial-reports.jsonl", "cameras-trial.lock",
+                     ".cameras-trial.abc123.tmp"]
+            keep = ["cameras-clips.json", "other.lock"]
+            for name in names + keep:
+                Path(d, name).write_text("x")
+            with patch.dict(os.environ, {"BDH_DATA_DIR": d}):
+                remove_trial_files()
+                remove_trial_files()  # nothing left: no error
+            self.assertEqual(sorted(os.listdir(d)), sorted(keep))
+
+    def _ready(self, env, argv):
+        import os
+        import tempfile
+        from pathlib import Path
+        from django.apps import apps
+        from cameras import events, popups, views
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "cameras-trial.json").write_text("x")
+            with patch.dict(os.environ, dict(env, BDH_DATA_DIR=d)), \
+                    patch.object(events.sys, "argv", argv), \
+                    patch.object(events, "start") as start, \
+                    patch.object(popups, "start"), \
+                    patch.object(views, "start_stream_keeper"):
+                apps.get_app_config("cameras").ready()
+            return os.listdir(d), start.called
+
+    def test_server_start_cleans_up_with_events_off(self):
+        runtime = ["/app/.venv/lib/python3.12/site-packages/bdh_sdk/runtime/__main__.py"]
+        self.assertEqual(self._ready({"BDH_CAMERAS_EVENTS": "off"}, runtime), ([], False))
+        self.assertEqual(self._ready({"BDH_CAMERAS_EVENTS": ""}, runtime), ([], True))
+        # Not the server (tests, migrate): nothing is touched.
+        self.assertEqual(self._ready({"BDH_CAMERAS_EVENTS": ""}, ["manage.py", "migrate"]),
+                         (["cameras-trial.json"], False))
+
+    def test_missing_data_dir_is_fine(self):
+        import os
+        from cameras.apps import remove_trial_files
+        with patch.dict(os.environ, {"BDH_DATA_DIR": "/nonexistent/cameras-data"}):
+            remove_trial_files()
+
+
+class Go2rtcDeadlineTests(SimpleTestCase):
+    """A page load's go2rtc registration is coalesced and bounded (review of c50d394, item 1)."""
+
+    URL = "http://localhost:1984"
+    CAMS = [{"name": "Front Door", "stream_name": "front_door",
+             "rtsp_url": "rtsps://host:7441/abc", "rtsp_url_low": "rtsps://host:7441/abc_low"}]
+    WAIT = 0.3
+
+    def setUp(self):
+        from cameras import views
+        from cameras.pool import Pool
+        self.views = views
+        pool = Pool(4, thread_name_prefix="go2rtc-put")
+        self.addCleanup(pool.shutdown)  # else its idle threads count in later thread budgets
+        for p in (patch.dict(views._wanted, {}, clear=True),
+                  patch("cameras.views.PAGE_STREAM_WAIT", self.WAIT, create=True),
+                  patch("cameras.views._PUT_POOL", pool)):
             p.start()
             self.addCleanup(p.stop)
-        frames_mod.clear()
-        self.addCleanup(frames_mod.clear)
-        from . import trial
-        self.trial = trial
+        self.addCleanup(self._settle)
 
-    def report(self, token, **extra):
-        body = {"trial": token, "reason": "complete", "ttfb_ms": 80, "tiles": [
-            {"cam": "pub", "first_ms": 900, "window_ms": 10000, "dropped": 1, "total": 300,
-             "complete": True, "transport": "webrtc", "poster": "inline", "poster_w": 32}], **extra}
-        return self.client.post("/cameras/trial/report/", json.dumps(body), content_type="application/json")
+    def _settle(self):
+        # PUTs outlive the page load that asked for them; let them finish.
+        for _ in range(500):
+            if not getattr(self.views, "_put_inflight", {}) and not getattr(self.views, "_list_inflight", {}):
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
 
-    def test_load_id_picks_its_arm_once(self):
-        token = self.trial.mint_load("sharp", 600)
-        resp = self.client.get(f"/cameras/?trial={token}")
-        self.assertEqual((resp.context["poster_arm"], resp.context["trial_id"]), ("sharp", token))
-        again = self.client.get(f"/cameras/?trial={token}")
-        self.assertEqual((again.context["poster_arm"], again.context["trial_id"]), ("blur", ""))
-        stored = (__import__("pathlib").Path(self.tmp) / "cameras-trial.json").read_text()
-        self.assertNotIn(token, stored)
+    def _listing(self, streams=None):
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(streams or {}).encode()
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        return resp
 
-    def test_one_report_per_load_within_the_window(self):
-        token = self.trial.mint_load("blur", 600)
-        self.assertEqual(self.report(token).status_code, 404)  # not loaded yet
-        self.client.get(f"/cameras/?trial={token}")
-        self.assertEqual(self.report(token).status_code, 200)
-        self.assertEqual(self.report(token).status_code, 404)
-        lines = self.trial.reports_path().read_text().splitlines()
-        self.assertEqual(len(lines), 1)
-        rec = json.loads(lines[0])
-        self.assertEqual((rec["arm"], rec["tag"]), ("blur", self.trial.tag(token)))
-        self.assertNotIn(token, lines[0])
-        late = self.trial.mint_load("blur", 600)
-        self.client.get(f"/cameras/?trial={late}")
-        with patch("cameras.trial.time.time", return_value=time.time() + self.trial.REPORT_WINDOW + 1):
-            self.assertEqual(self.report(late).status_code, 404)
-
-    def test_consume_is_atomic(self):
+    def _timed(self, n):
         import threading
-        token = self.trial.mint_load("none", 600)
-        got = []
-        threads = [threading.Thread(target=lambda: got.append(self.trial.consume_load(token)))
-                   for _ in range(8)]
+        took = []
+        ready = threading.Barrier(n)
+
+        def load():
+            ready.wait(5)
+            t0 = time.monotonic()
+            _register_streams_with_go2rtc(self.URL, self.CAMS)
+            took.append(time.monotonic() - t0)
+        threads = [threading.Thread(target=load, name=f"burst-{i}") for i in range(n)]
         for t in threads:
             t.start()
         for t in threads:
-            t.join()
-        self.assertEqual((len(got), got.count("none"), got.count(None)), (8, 1, 7))
+            t.join(30)
+        return took
 
-    def test_control_needs_the_header_token(self):
-        control = self.trial.mint_control(600)
-        load = self.trial.mint_load("blur", 600)
-        url = "/cameras/trial/control/state/"
-        self.assertEqual(self.client.post(url).status_code, 404)
-        self.assertEqual(self.client.post(f"{url}?token={control}").status_code, 404)
-        self.assertEqual(self.client.post(url, HTTP_X_CAMERAS_TRIAL_CONTROL=load).status_code, 404)
-        self.assertEqual(self.client.post("/cameras/trial/control/nope/",
-                                          HTTP_X_CAMERAS_TRIAL_CONTROL=control).status_code, 404)
-        self.assertEqual(self.client.get(url, HTTP_X_CAMERAS_TRIAL_CONTROL=control).status_code, 405)
-        resp = self.client.post(url, HTTP_X_CAMERAS_TRIAL_CONTROL=control)
-        self.assertEqual(resp.status_code, 200)
-        self.assertIn("stats", resp.json())
-        # A load id can't report as a control token either, nor the other way round.
-        self.assertEqual(self.report(control).status_code, 404)
+    def test_slow_companion_one_put_per_stream_and_pages_render(self):
+        puts = []
 
-    def test_control_operations(self):
-        control = self.trial.mint_control(600)
-        h = {"HTTP_X_CAMERAS_TRIAL_CONTROL": control}
-        url = "/cameras/trial/control/prime/"
-        # PR #122 review 3, item 3: prime and the roster come from one
-        # pinned tab, by exact slug; another NVR's camera never enters it.
-        with patch("cameras.views._fetch_live", return_value=_checker_jpeg()) as fetch:
-            self.assertEqual(self.client.post(url, **h).status_code, 400)
-            self.assertEqual(self.client.post(url + "?site=nowhere", **h).status_code, 400)
-            self.assertEqual(fetch.call_count, 0)
-            primed = self.client.post(url + "?site=home", **h).json()
-        self.assertEqual((primed["site"], primed["roster"]), ("home", ["pub", "shed"]))
-        self.assertEqual(primed["primed"], {"pub": True, "shed": True})
-        self.assertEqual(sorted(primed["state"]["stills"]), ["pub:640", "shed:640"])
-        self.assertEqual(fetch.call_count, 2)
-        state = self.client.post("/cameras/trial/control/state/?site=cabin", **h).json()
-        self.assertEqual((state["site"], state["roster"]), ("cabin", ["priv"]))
-        frames_mod.live_derive(("pub", 640), 'blur', frames_mod.blurred)
-        state = self.client.post("/cameras/trial/control/reset/", **h).json()
-        self.assertEqual((state["derived"], len(state["stills"])), (0, 2))
-        state = self.client.post("/cameras/trial/control/clear/", **h).json()
-        self.assertEqual((state["stills"], state["epoch"] > 0), ({}, True))
+        def put(go2rtc_url, name, srcs, **kw):
+            puts.append(name)
+            time.sleep(1.5)  # a companion that takes its time
+        with patch("cameras.views.urllib.request.urlopen", return_value=self._listing()), \
+                patch("cameras.views._put_stream", side_effect=put):
+            took = self._timed(10)
+            self._settle()
+        self.assertEqual(len(took), 10)
+        self.assertLess(max(took), self.WAIT + 0.5, f"page loads waited {max(took):.1f}s")
+        self.assertEqual(sorted(puts), ["front_door", "front_door_low"])
 
-    def test_load_snapshot_matches_the_control_roster(self):
-        """The page's load-time record lists the same tab's cameras the
-        control op primes, so the harness can compare them."""
-        control = self.trial.mint_control(600)
-        h = {"HTTP_X_CAMERAS_TRIAL_CONTROL": control}
-        roster = self.client.post("/cameras/trial/control/state/?site=home", **h).json()["roster"]
-        token = self.trial.mint_load("blur", 600)
-        self.client.get(f"/cameras/?site=home&trial={token}")
-        _, info = self.trial.consume_report(token)
-        self.assertEqual((info["site"], sorted(info["cams"])), ("home", sorted(roster)))
-    def test_expired_credentials(self):
-        token = self.trial.mint_load("blur", 60)
-        control = self.trial.mint_control(60)
-        with patch("cameras.trial.time.time", return_value=time.time() + 120):
-            self.assertIsNone(self.trial.consume_load(token))
-            self.assertEqual(self.client.post("/cameras/trial/control/state/",
-                                              HTTP_X_CAMERAS_TRIAL_CONTROL=control).status_code, 404)
+    def test_unavailable_companion_doesnt_hold_the_page(self):
+        import urllib.error
 
-    def test_report_schema(self):
-        clean = self.trial.clean_report
-        self.assertIsNone(clean({"tiles": "x"}))
-        out = clean({"tiles": [{"cam": "a" * 100, "first_ms": -5, "window_ms": 9999, "dropped": 1e9,
-                                "complete": True, "transport": "evil", "poster": "inline", "x": 1}] * 40,
-                     "ttfb_ms": "1", "reason": "nope", "extra": "dropped"})
-        self.assertEqual(len(out["tiles"]), self.trial.MAX_TILES)
-        tile = out["tiles"][0]
-        self.assertEqual((len(tile["cam"]), tile["first_ms"], tile["dropped"]), (64, 0, self.trial.FRAMES_MAX))
-        self.assertFalse(tile["complete"])  # a window under 10 s is never complete
-        self.assertEqual((tile["transport"], tile["poster"]), ("", "inline"))
-        self.assertNotIn("x", tile)
-        self.assertNotIn("extra", out)
-        self.assertEqual((out["ttfb_ms"], out["reason"]), (None, ""))
-        token = self.trial.mint_load("blur", 600)
-        self.client.get(f"/cameras/?trial={token}")
-        big = self.client.post("/cameras/trial/report/", "x" * (self.trial.MAX_REPORT_BYTES + 1),
-                               content_type="application/json")
-        self.assertEqual(big.status_code, 400)
+        def hang(req, timeout=None):
+            time.sleep(min(timeout or 30, 2))
+            raise urllib.error.URLError("timed out")
+        # Listing and PUTs (the real _put_stream) both hang to their timeout.
+        with patch("cameras.views.urllib.request.urlopen", side_effect=hang):
+            took = self._timed(4)
+            self.assertLess(max(took), self.WAIT + 0.5, f"page loads waited {max(took):.1f}s")
+            self._settle()
 
-    def test_load_ids_stay_out_of_the_log(self):
-        token = self.trial.mint_load("blur", 600)
-        with self.assertLogs("cameras", level="INFO") as logs:
-            self.client.get(f"/cameras/?trial={token}")
-            self.report(token)
-        self.assertTrue(any(self.trial.tag(token) in line for line in logs.output))
-        self.assertFalse(any(token in line for line in logs.output))
+    def test_no_thread_no_go2rtc_io_in_the_request(self):
+        # With no thread to spare a request doesn't list or PUT in its own
+        # thread (a socket timeout is per read, not wall clock); the keeper,
+        # a background thread, registers what it remembered.
+        urlopen = MagicMock(return_value=self._listing())
+        with patch("cameras.views.urllib.request.urlopen", urlopen), \
+                patch("cameras.views._put_stream", return_value=True) as put, \
+                patch("cameras.views._seed_from_protect"), _ThreadBudget(0):
+            t0 = time.monotonic()
+            _register_streams_with_go2rtc(self.URL, self.CAMS)
+            took = time.monotonic() - t0
+            self.assertEqual((urlopen.call_count, put.call_count), (0, 0))
+            self.assertIn("front_door", self.views._wanted[self.URL])
+            self.views.keep_streams_once()
+        self.assertLess(took, 0.1, f"the request waited {took:.2f}s")
+        self.assertEqual(sorted(c.args[1] for c in put.call_args_list), ["front_door", "front_door_low"])
 
-    def test_management_command(self):
-        import io
-        from django.core.management import call_command
-        out = io.StringIO()
-        call_command("cameras_trial", "mint-load", "--arm", "sharp", "--count", "3", "--ttl", "5m", stdout=out)
-        tokens = out.getvalue().split()
-        self.assertEqual(len(set(tokens)), 3)
-        self.assertEqual([self.trial.consume_load(t) for t in tokens], ["sharp"] * 3)
-        out = io.StringIO()
-        call_command("cameras_trial", "mint-control", stdout=out)
-        self.assertEqual(len(out.getvalue().split()), 1)
+    def test_listing_is_wall_clock_bounded(self):
+        # A companion that trickles its listing a byte at a time never trips
+        # a per-read socket timeout; the request still answers on time.
+        server = _TrickleGo2rtc(seconds=2.0)
+        self.addCleanup(server.close)
+        t0 = time.monotonic()
+        _register_streams_with_go2rtc(server.url, self.CAMS)
+        took = time.monotonic() - t0
+        self.assertLess(took, self.WAIT + 0.3, f"a trickled listing held the request {took:.2f}s")
 
-    def test_trial_page_is_not_stored_or_referred(self):
-        token = self.trial.mint_load("blur", 600)
-        for query in (f"?trial={token}", "?trial=spent-or-bogus"):
-            with self.subTest(query=query[:12]):
-                resp = self.client.get(f"/cameras/{query}")
-                self.assertEqual(resp["Cache-Control"], "no-store")
-                self.assertEqual(resp["Referrer-Policy"], "no-referrer")
-        self.assertNotIn("Referrer-Policy", self.client.get("/cameras/"))
+    def test_stale_listing_doesnt_put_a_registered_stream_again(self):
+        # B's listing started while A's PUT was in flight and came back after
+        # it finished: the streams aren't in it, but they aren't missing.
+        import threading
+        listings, puts = [], []
+        put_go, b_listing = threading.Event(), threading.Event()
 
-    def test_requests_never_create_the_store_and_fail_closed(self):
-        """A ?trial= request can't write to /data, and an unusable data dir is
-        no credential (the default page), never a 500."""
-        resp = self.client.get("/cameras/?trial=nope")
-        self.assertEqual((resp.status_code, resp.context["poster_arm"]), (200, "blur"))
-        self.assertEqual(os.listdir(self.tmp), [])
-        self.assertEqual(self.report("nope").status_code, 404)
-        self.assertEqual(os.listdir(self.tmp), [])
-        token = self.trial.mint_load("sharp", 600)
-        with patch.object(self.trial, "_locked", side_effect=PermissionError(13, "denied")):
-            self.assertIsNone(self.trial.consume_load(token))
-            self.assertIsNone(self.trial.consume_report(token))
-            resp = self.client.get(f"/cameras/?trial={token}")
-            self.assertEqual((resp.status_code, resp.context["poster_arm"]), (200, "blur"))
-            self.assertEqual(self.client.post(
-                "/cameras/trial/control/state/", HTTP_X_CAMERAS_TRIAL_CONTROL="x").status_code, 404)
+        def urlopen(req, timeout=None):
+            listings.append(time.monotonic())
+            if len(listings) == 2:
+                b_listing.wait(5)  # B's listing is slow
+            return self._listing()
 
-    def test_non_finite_numbers_are_refused(self):
-        clean = self.trial.clean_report
-        out = clean({"ttfb_ms": float("inf"), "tiles": [
-            {"first_ms": float("nan"), "window_ms": float("inf"), "dropped": float("-inf"),
-             "total": 300, "complete": True}]})
-        tile = out["tiles"][0]
-        self.assertEqual((out["ttfb_ms"], tile["first_ms"], tile["window_ms"], tile["dropped"]),
-                         (None, None, None, None))
-        self.assertFalse(tile["complete"])
-        token = self.trial.mint_load("blur", 600)
-        self.client.get(f"/cameras/?trial={token}")
-        for literal in ("NaN", "Infinity", "-Infinity"):
-            body = ('{"trial": "%s", "tiles": [{"cam": "pub", "first_ms": %s, "window_ms": 10000,'
-                    ' "dropped": 0, "total": 300, "complete": true}]}' % (token, literal))
-            resp = self.client.post("/cameras/trial/report/", body, content_type="application/json")
-            self.assertEqual(resp.status_code, 400, literal)
-        # Refused bodies don't use up the load's one report.
-        self.assertEqual(self.report(token).status_code, 200)
+        def put(go2rtc_url, name, srcs, **kw):
+            puts.append(name)
+            put_go.wait(5)
+            return True
 
-    def test_huge_integers_are_clamped_not_a_server_error(self):
-        """A JSON integer too big for float() (math.isfinite raised
-        OverflowError -> 500) is clamped as an integer; one too long for
-        Python's int parser is a 400 (PR #122 review 2, item 6)."""
-        clean = self.trial.clean_report
-        huge = 10 ** 400
-        out = clean({"ttfb_ms": huge, "tiles": [{"first_ms": huge, "dropped": -huge, "total": huge}]})
-        tile = out["tiles"][0]
-        self.assertEqual((out["ttfb_ms"], tile["first_ms"], tile["dropped"]),
-                         (self.trial.MS_MAX, self.trial.MS_MAX, 0))
-        self.assertEqual(tile["total"], self.trial.FRAMES_MAX)
-        self.assertIsInstance(tile["first_ms"], int)
-        token = self.trial.mint_load("blur", 600)
-        self.client.get(f"/cameras/?trial={token}")
-        too_long = '{"trial": "%s", "tiles": [], "ttfb_ms": 1%s}' % (token, "0" * 5000)
-        resp = self.client.post("/cameras/trial/report/", too_long, content_type="application/json")
-        self.assertEqual(resp.status_code, 400)
-        body = ('{"trial": "%s", "reason": "complete", "ttfb_ms": 1%s, "tiles": [{"cam": "pub",'
-                ' "first_ms": 1%s, "window_ms": 10000, "dropped": 0, "total": 300, "complete": true}]}'
-                % (token, "0" * 400, "0" * 400))
-        resp = self.client.post("/cameras/trial/report/", body, content_type="application/json")
-        self.assertEqual(resp.status_code, 200)
-        rec = json.loads(self.trial.reports_path().read_text().splitlines()[-1])
-        self.assertEqual(rec["ttfb_ms"], self.trial.MS_MAX)
+        def until(cond):
+            for _ in range(500):
+                if cond():
+                    return
+                time.sleep(0.01)
+            self.fail("timed out")
+        with patch("cameras.views.urllib.request.urlopen", side_effect=urlopen), \
+                patch("cameras.views._put_stream", side_effect=put), \
+                patch("cameras.views.PAGE_STREAM_WAIT", 3.0):
+            a = threading.Thread(target=_register_streams_with_go2rtc, args=(self.URL, self.CAMS))
+            a.start()
+            until(lambda: len(puts) == 2)  # A's PUTs are in flight
+            b = threading.Thread(target=_register_streams_with_go2rtc, args=(self.URL, self.CAMS))
+            b.start()
+            until(lambda: len(listings) == 2)  # B is listing
+            put_go.set()
+            a.join(5)
+            b_listing.set()
+            b.join(5)
+            self._settle()
+        self.assertEqual(sorted(puts), ["front_door", "front_door_low"], "B registered them again")
 
-    def test_filtered_is_kept_only_as_a_bool_and_loads_record_their_cameras(self):
-        clean = self.trial.clean_report
-        self.assertIs(clean({"tiles": [], "filtered": False})["filtered"], False)
-        self.assertIs(clean({"tiles": [], "filtered": True})["filtered"], True)
-        for bad in (None, 0, "no", [False]):
-            self.assertIsNone(clean({"tiles": [], "filtered": bad})["filtered"], bad)
-        self.assertIsNone(clean({"tiles": []})["filtered"])
-        token = self.trial.mint_load("blur", 600)
-        self.client.get(f"/cameras/?trial={token}")
-        arm, info = self.trial.consume_report(token)
-        self.assertEqual(arm, "blur")
-        self.assertEqual(sorted(info), ["cache", "cams", "role", "show_events", "site"])
-        self.assertTrue(all(isinstance(c, str) and c for c in info["cams"]))
+    def test_a_put_that_finishes_before_the_reservation_isnt_sent_again(self):
+        # Review of 3a3e809, item 1: A finds the streams missing, then pauses
+        # before it reserves their PUTs; B lists, PUTs and finishes them.
+        # A, resumed, must not PUT them again.
+        import threading
+        from cameras.deadline import Deadline
+        puts = []
+        a_paused, b_done = threading.Event(), threading.Event()
+        real = self.views._register
 
-    def test_unobserved_windows_are_incomplete(self):
-        base = {"first_ms": 900, "window_ms": 10000, "dropped": 0, "total": 300, "complete": True}
-        clean = self.trial.clean_report
-        self.assertTrue(clean({"tiles": [base]})["tiles"][0]["complete"])
-        for why in ("hidden", "no_counters", "no_frame", "short", "replaced"):
-            self.assertFalse(clean({"tiles": [{**base, "unobserved": why}]})["tiles"][0]["complete"], why)
-        self.assertFalse(clean({"tiles": [{**base, "total": None}]})["tiles"][0]["complete"])
+        def register(*args, **kwargs):
+            if threading.current_thread().name == "caller-A":
+                a_paused.set()
+                self.assertTrue(b_done.wait(5))
+            return real(*args, **kwargs)
 
-    def test_gap_censored_is_kept_only_as_true(self):
-        clean = self.trial.clean_report
-        self.assertIs(clean({"tiles": [{"gap_ms": 31000, "gap_censored": True}]})["tiles"][0]["gap_censored"], True)
-        for bad in (False, None, 1, "yes"):
-            self.assertIs(clean({"tiles": [{"gap_censored": bad}]})["tiles"][0]["gap_censored"], False, bad)
+        def put(go2rtc_url, name, srcs, **kw):
+            puts.append(name)
+            return True
 
-    def test_store_is_locked_across_processes_and_written_atomically(self):
-        import multiprocessing
-        ctx = multiprocessing.get_context("fork")
-        token = self.trial.mint_load("sharp", 600)
-        results = ctx.Queue()
+        with patch("cameras.views.urllib.request.urlopen", side_effect=lambda *a, **k: self._listing()), \
+                patch("cameras.views._put_stream", side_effect=put), \
+                patch("cameras.views._register", side_effect=register):
+            a = threading.Thread(target=_register_streams_with_go2rtc, name="caller-A",
+                                 args=(self.URL, self.CAMS, Deadline(5)))
+            a.start()
+            self.assertTrue(a_paused.wait(5))
+            _register_streams_with_go2rtc(self.URL, self.CAMS, Deadline(5))  # B, start to finish
+            self.assertEqual(sorted(puts), ["front_door", "front_door_low"])
+            b_done.set()
+            a.join(5)
+            self.assertFalse(a.is_alive())
+            self._settle()
+        self.assertEqual(sorted(puts), ["front_door", "front_door_low"], "A registered them again")
 
-        def consume(q):
-            q.put(self.trial.consume_load(token) or "")
-        procs = [ctx.Process(target=consume, args=(results,)) for _ in range(6)]
-        for p in procs:
+
+class _TrickleGo2rtc:
+    """A loopback go2rtc that sends its stream listing one byte at a time
+    over ``seconds`` and answers anything else at once."""
+
+    def __init__(self, seconds):
+        import socket
+        import threading
+        self.seconds = seconds
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        self.closed = threading.Event()
+        threading.Thread(target=self._serve, name="burst-trickle", daemon=True).start()
+
+    def _serve(self):
+        import threading
+        while not self.closed.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._answer, args=(conn,), name="burst-trickle-conn", daemon=True).start()
+
+    def _answer(self, conn):
+        with conn:
+            try:
+                head = conn.recv(65536).decode("latin-1")
+                if head.startswith("GET /api/streams"):
+                    body = b"{" + b" " * 38 + b"}"
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
+                    for i in range(len(body)):
+                        if self.closed.wait(self.seconds / len(body)):
+                            return
+                        conn.sendall(body[i:i + 1])
+                else:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed.set()
+        self.sock.close()
+
+
+class RequestStreamWaitTests(TestCase):
+    """Every request that registers go2rtc streams answers within
+    PAGE_STREAM_WAIT, however slow the companion: page, pop-up and talk.
+    talk_prepare used to wait for every PUT (the same unbounded wait as the
+    page before e397bcc)."""
+
+    WAIT = 0.3
+    TALKBACK = {'url': 'rtp://192.168.1.135:7004', 'codec': 'opus', 'rate': 24000}
+    CAM = {'name': 'Front Door', 'stream_name': 'front_door', 'camera_id': 'door1',
+           'rtsp_url': 'rtsps://host:7441/abc', 'rtsp_url_low': 'rtsps://host:7441/abc_low',
+           'is_ptz': False, 'ptz_presets': 0, 'has_mic': True, 'has_speaker': True,
+           'talkback': TALKBACK}
+    # view name -> (method, url) that reaches it
+    REQUESTS = {
+        'camera_feed_view': ('get', '/cameras/'),
+        'popup': ('get', '/cameras/popup/door1/'),
+        'talk_prepare': ('post', '/cameras/api/talk/prepare/?camera=door1'),
+    }
+
+    def setUp(self):
+        from cameras import views
+        from cameras.pool import Pool
+        self.views = views
+        sites = [{'id': '1', 'name': 'Test Site', 'host': '192.168.10.1', 'cameras': [self.CAM]}]
+        pool = Pool(4, thread_name_prefix='go2rtc-put')
+        self.addCleanup(pool.shutdown)  # else its idle threads count in later thread budgets
+        for p in (patch.dict(views._wanted, {}, clear=True),
+                  patch('cameras.views.PAGE_STREAM_WAIT', self.WAIT),
+                  patch('cameras.views._PUT_POOL', pool),
+                  patch('cameras.policy.is_admin', return_value=True),
+                  patch('cameras.config.protect_sites', return_value=[{'id': '1', 'name': 'Test Site'}]),
+                  patch('cameras.views.get_protect_cameras', return_value=sites),
+                  patch('cameras.views.refresh_talkback', return_value=self.CAM),
+                  patch('cameras.views._cached_poster', return_value=None)):
             p.start()
-        got = sorted(results.get(timeout=20) for _ in procs)
-        for p in procs:
-            p.join(10)
-        self.assertEqual(got, [""] * 5 + ["sharp"])
-        # Concurrent mints from several processes all land (no lost update).
-        minted = ctx.Queue()
-        procs = [ctx.Process(target=lambda q: q.put(self.trial.mint_load("blur", 600)), args=(minted,))
-                 for _ in range(6)]
-        for p in procs:
+            self.addCleanup(p.stop)
+        self.addCleanup(self._settle)
+
+    def _settle(self):
+        for _ in range(500):
+            if not self.views._put_inflight and not getattr(self.views, "_list_inflight", {}):
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
+
+    @staticmethod
+    def _listing():
+        resp = MagicMock()
+        resp.read.return_value = b'{}'
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        return resp
+
+    def test_every_request_path_is_covered(self):
+        """A new view that reaches _sync_streams must be added to REQUESTS."""
+        import ast
+        import inspect
+        from cameras import urls, views
+
+        tree = ast.parse(inspect.getsource(views))
+        calls = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                calls[node.name] = {n.func.id for n in ast.walk(node)
+                                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        reaches = {'_sync_streams'}
+        while True:
+            more = {f for f, called in calls.items() if called & reaches} - reaches
+            if not more:
+                break
+            reaches |= more
+        routed = {p.callback.__name__ for p in urls.urlpatterns}
+        self.assertEqual(reaches & routed, set(self.REQUESTS))
+
+    def test_only_the_keeper_waits_without_a_deadline(self):
+        # Every routed request makes one Deadline and passes it down; only the
+        # keeper (a background thread) passes NEVER.
+        import ast
+        import inspect
+        from cameras import views
+
+        unbounded, undeadlined = [], []
+        targets = {'_sync_streams', '_register_streams_with_go2rtc', 'get_go2rtc_streams'}
+        for node in ast.walk(ast.parse(inspect.getsource(views))):
+            if isinstance(node, ast.FunctionDef):
+                for call in ast.walk(node):
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                            and call.func.id in targets):
+                        args = [*call.args, *(k.value for k in call.keywords)]
+                        if any(isinstance(a, ast.Name) and a.id == 'NEVER' for a in args):
+                            unbounded.append(node.name)
+                        elif node.name in self.REQUESTS and not any(
+                                isinstance(a, ast.Call) and getattr(a.func, 'id', '') == 'Deadline'
+                                for a in args):
+                            undeadlined.append(node.name)
+        self.assertEqual(unbounded, ['keep_streams_once'])
+        self.assertEqual(undeadlined, [], 'requests must pass their one Deadline')
+
+    def test_grid_shares_one_budget_across_nvrs(self):
+        import urllib.error
+        sites = [{'id': str(i), 'name': f'Site {i}', 'host': f'192.168.10.{i}',
+                  'cameras': [dict(self.CAM, camera_id=f'c{i}', stream_name=f'cam_{i}', talkback=None)]}
+                 for i in range(1, 5)]
+
+        def hang(req, timeout=None):
+            time.sleep(min(timeout or 30, 2))
+            raise urllib.error.URLError('timed out')
+        with patch('cameras.views.get_protect_cameras', return_value=sites), \
+                patch('cameras.views.urllib.request.urlopen', side_effect=hang):
+            t0 = time.monotonic()
+            response = self.client.get('/cameras/')
+            took = time.monotonic() - t0
+            self._settle()
+        self.assertEqual(response.status_code, 200)
+        self.assertLess(took, self.WAIT + 0.4, f'4 NVRs waited {took:.2f}s (one budget each?)')
+
+    def test_slow_companion_doesnt_hold_any_request(self):
+        def put(go2rtc_url, name, srcs, **kw):
+            time.sleep(1.5)
+        with patch('cameras.views.urllib.request.urlopen', return_value=self._listing()), \
+                patch('cameras.views._put_stream', side_effect=put):
+            for view, (method, url) in self.REQUESTS.items():
+                with self.subTest(view=view):
+                    t0 = time.monotonic()
+                    response = getattr(self.client, method)(url)
+                    took = time.monotonic() - t0
+                    self.assertEqual(response.status_code, 200)
+                    self.assertLess(took, self.WAIT + 0.7, f'{view} waited {took:.1f}s')
+                    self._settle()
+
+    def test_unavailable_companion_doesnt_hold_any_request(self):
+        import urllib.error
+
+        def hang(req, timeout=None):
+            time.sleep(min(timeout or 30, 2))
+            raise urllib.error.URLError('timed out')
+        with patch('cameras.views.urllib.request.urlopen', side_effect=hang):
+            for view, (method, url) in self.REQUESTS.items():
+                with self.subTest(view=view):
+                    t0 = time.monotonic()
+                    response = getattr(self.client, method)(url)
+                    took = time.monotonic() - t0
+                    self.assertEqual(response.status_code, 200)
+                    self.assertLess(took, self.WAIT + 0.7, f'{view} waited {took:.1f}s')
+                    self._settle()
+
+
+MANY_SITES = [{"host": f"10.9.1.{i}", "api_key": f"k{i}", "name": f"Site {i}"} for i in range(1, 10)]
+
+
+@override_settings(**protect_settings(MANY_SITES))
+class ProtectRefreshBoundsTests(SimpleTestCase):
+    """Many NVRs and a long Retry-After keep to fixed threads and a bounded wait
+    (review of c50d394, item 2)."""
+
+    WAIT = 0.6
+
+    def setUp(self):
+        from cameras import protect_api
+        self.protect_api = protect_api
+        clear_cache()
+        self.addCleanup(clear_cache)
+        for p in (patch("cameras.protect_api.config.remember_detections"),
+                  patch("cameras.protect_api.REFRESH_WAIT", self.WAIT, create=True)):
             p.start()
-        tokens = [minted.get(timeout=20) for _ in procs]
-        for p in procs:
-            p.join(10)
-        self.assertEqual([self.trial.consume_load(t) for t in tokens], ["blur"] * 6)
-        # A failed write leaves the old store whole and no temp file behind.
-        path = __import__("pathlib").Path(self.tmp) / "cameras-trial.json"
-        before = path.read_text()
-        with patch("cameras.trial.os.replace", side_effect=OSError("disk")):
-            with self.assertRaises(OSError):
-                self.trial.mint_load("blur", 600)
-        self.assertEqual(path.read_text(), before)
-        self.assertEqual(sorted(p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")), [])
+            self.addCleanup(p.stop)
+
+    def _idle(self):
+        import threading
+        # The refresh outlives the caller's wait; don't leave it to the next test.
+        # Time-based: time.sleep may be patched (it's protect_api.time.sleep too).
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            if getattr(self.protect_api, "_flight", None) is None:
+                return
+            threading.Event().wait(0.01)
+        self.fail("the Protect refresh never finished")
+
+    def test_many_nvrs_long_retry_after(self):
+        import threading
+        import requests
+        sleeps, peak = [], [0]
+
+        def rate_limited(url, **kw):
+            n = sum(1 for t in threading.enumerate() if t.name.startswith("protect-") and t.is_alive())
+            peak[0] = max(peak[0], n)
+            time.sleep(0.05)
+            resp = MagicMock(status_code=429, headers={"Retry-After": "120"})
+            resp.raise_for_status.side_effect = requests.HTTPError("429")
+            return resp
+
+        real_sleep = time.sleep  # protect_api.time is this time module
+
+        def sleep(delay):
+            sleeps.append(delay)
+            real_sleep(min(delay, 5) / 50)
+
+        with patch("cameras.protect_api.requests.get", side_effect=rate_limited), \
+                patch("cameras.protect_api.time.sleep", side_effect=sleep):
+            t0 = time.monotonic()
+            sites = get_protect_cameras()
+            took = time.monotonic() - t0
+            self._idle()
+        self.assertEqual(len(sites), len(MANY_SITES))
+        self.assertTrue(all(not s["ok"] for s in sites))
+        self.assertLess(took, self.WAIT + 0.5, f"the page waited {took:.1f}s")
+        self.assertTrue(sleeps and max(sleeps) <= 5.0, f"slept {max(sleeps or [0])}s")
+        self.assertLessEqual(peak[0], 7, "Protect threads must not grow with the NVR count")
+
+
+@override_settings(**protect_settings(BURST_SITES))
+class ProtectFlightBindingTests(SimpleTestCase):
+    """A caller is bound to the refresh in progress when it arrived (review of c50d394, item 3)."""
+
+    def setUp(self):
+        clear_cache()
+        self.addCleanup(clear_cache)
+        remember = patch("cameras.protect_api.config.remember_detections")
+        remember.start()
+        self.addCleanup(remember.stop)
+
+    def test_overlapping_caller_gets_the_failure_later_caller_retries(self):
+        import threading
+        from cameras import protect_api
+        entered, release, a_done = threading.Event(), threading.Event(), threading.Event()
+        calls, out = [], {}
+
+        def fetch(host, api_key, name):
+            calls.append(host)
+            entered.set()
+            release.wait(5)
+            return None, False
+
+        real_cache = protect_api.django_cache
+        held = []
+
+        class StallingCache:
+            # B's cache scan stalls until A's refresh has failed and finished.
+            # (django.core.cache.cache is a per-thread proxy, so patching
+            # its .get would only reach the test's own thread.)
+            def get(self, key, *a, **kw):
+                if threading.current_thread().name == "caller-B" and not held:
+                    held.append(key)
+                    a_done.wait(5)
+                return real_cache.get(key, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_cache, name)
+
+        def run(name):
+            out[name] = get_protect_cameras()
+            if name == "caller-A":
+                a_done.set()
+
+        with patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch), \
+                patch("cameras.protect_api.django_cache", StallingCache()):
+            a = threading.Thread(target=run, args=("caller-A",), name="caller-A")
+            a.start()
+            self.assertTrue(entered.wait(5))
+            b = threading.Thread(target=run, args=("caller-B",), name="caller-B")
+            b.start()
+            time.sleep(0.1)  # B has arrived and is in its cache scan
+            release.set()
+            a.join(10)
+            b.join(10)
+            self.assertTrue(held, "B's cache scan never stalled")
+            self.assertEqual(sorted(calls), ["10.9.0.1", "10.9.0.2"],
+                             "B overlapped A's refresh and must take its answer, not refetch")
+            self.assertEqual([s["ok"] for s in out["caller-B"]], [False, False])
+            # C arrives with nothing in flight: it tries again.
+            calls.clear()
+            out["caller-C"] = get_protect_cameras()
+            self.assertEqual(sorted(calls), ["10.9.0.1", "10.9.0.2"])
+
+    def test_refresh_for_other_sites_is_waited_out_then_led(self):
+        # A refresh for North only is running when South's cache expires: a
+        # caller missing South waits it out and refreshes South itself,
+        # rather than taking North's refresh as South's answer.
+        import threading
+        from django.core.cache import cache
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        south = [{"name": "S", "stream_name": "south_s", "camera_id": "s"}]
+        north = [{"name": "N", "stream_name": "north_n", "camera_id": "n"}]
+        cache.set(f"{CACHE_KEY_PREFIX}10.9.0.2", south, 60)
+        entered, release = threading.Event(), threading.Event()
+        calls, out = [], {}
+
+        def fetch(host, api_key, name):
+            calls.append(host)
+            if host == "10.9.0.1":
+                entered.set()
+                release.wait(5)
+                return north, True
+            return south, True
+
+        with patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch):
+            a = threading.Thread(target=lambda: out.setdefault("a", get_protect_cameras()))
+            a.start()
+            self.assertTrue(entered.wait(5))
+            cache.delete(f"{CACHE_KEY_PREFIX}10.9.0.2")
+            b = threading.Thread(target=lambda: out.setdefault("b", get_protect_cameras()))
+            b.start()
+            time.sleep(0.1)
+            release.set()
+            a.join(10)
+            b.join(10)
+        self.assertEqual(calls, ["10.9.0.1", "10.9.0.2"])
+        self.assertEqual([s["ok"] for s in out["b"]], [True, True])
+        self.assertEqual([s["cameras"] for s in out["b"]], [north, south])
+
+    def test_clear_cache_detaches_the_refresh_in_progress(self):
+        # The NVRs changed mid-refresh: later callers start their own, and
+        # the old refresh's answer isn't cached.
+        import threading
+        from django.core.cache import cache
+        from cameras.protect_api import CACHE_KEY_PREFIX, clear_cache as protect_clear
+        old = [{"name": "Old", "stream_name": "old", "camera_id": "old"}]
+        new = [{"name": "New", "stream_name": "new", "camera_id": "new"}]
+        entered, release = threading.Event(), threading.Event()
+        calls, out = [], {}
+
+        def fetch(host, api_key, name):
+            calls.append(host)
+            if len(calls) <= 2:
+                entered.set()
+                release.wait(5)
+                return old, True
+            return new, True
+
+        with patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch):
+            a = threading.Thread(target=lambda: out.setdefault("a", get_protect_cameras()))
+            a.start()
+            self.assertTrue(entered.wait(5))
+            protect_clear()
+            b = threading.Thread(target=lambda: out.setdefault("b", get_protect_cameras()))
+            b.start()
+            time.sleep(0.2)
+            release.set()
+            a.join(10)
+            b.join(10)
+        self.assertEqual([s["cameras"] for s in out["b"]], [new, new])
+        self.assertEqual(cache.get(f"{CACHE_KEY_PREFIX}10.9.0.1"), new)
+
+
+class NoRealNetworkTests(SimpleTestCase):
+    """Nothing in this file reaches a real host unless a test mocks it (see _no_real_nvr)."""
+
+    def test_protect_requests_fail_fast(self):
+        import requests
+        t0 = time.monotonic()
+        with self.assertRaises(requests.ConnectionError):
+            requests.get("https://10.0.0.5/proxy/protect/integration/v1/cameras", timeout=15)
+        self.assertLess(time.monotonic() - t0, 1)

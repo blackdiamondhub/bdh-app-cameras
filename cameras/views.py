@@ -7,7 +7,7 @@ import time
 import urllib.request
 import urllib.error
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, TimeoutError as FutureTimeout, wait as futures_wait
 from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import wraps
 
@@ -19,11 +19,12 @@ from django.shortcuts import render
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.clickjacking import xframe_options_sameorigin
-from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from . import access_api, clips, config, events, frames, policy, popups, trial
+from . import access_api, clips, config, events, frames, policy, popups
+from .deadline import NEVER, Deadline
 from .models import ProtectEvent
+from .pool import Pool
 from .protect_api import (
     get_protect_cameras, ptz_goto_preset, refresh_talkback, talk_stream_name, talkback_source,
 )
@@ -45,30 +46,33 @@ def push_topics(request):
     return [events.CHANGED_TOPIC] if policy.can_see_events(request) else []
 
 
-def get_go2rtc_streams(go2rtc_url):
+def get_go2rtc_streams(go2rtc_url, deadline=None):
     """Fetch the list of configured streams from go2rtc API.
 
     Used as a fallback when UniFi Protect is not configured — shows
     whatever streams are already registered in go2rtc (e.g. manually
-    configured in go2rtc.yaml).
+    configured in go2rtc.yaml). Waits until ``deadline`` (default
+    :data:`PAGE_STREAM_WAIT` from now) at most, then answers with none.
     """
+    deadline = deadline or Deadline(PAGE_STREAM_WAIT)
     try:
-        req = urllib.request.Request(f'{go2rtc_url}/api/streams')
-        with urllib.request.urlopen(req, timeout=5) as response:
-            data = json.loads(response.read())
-            return [
-                {
-                    'name': name,
-                    'display_name': name.replace('_', ' ').replace('-', ' ').title(),
-                }
-                for name in sorted(data.keys())
-            ]
-    except (urllib.error.URLError, json.JSONDecodeError, OSError) as e:
+        data = _listing(go2rtc_url, deadline).result(timeout=deadline.left())
+    except FutureTimeout:
+        logger.warning("go2rtc at %s didn't list its streams in time", go2rtc_url)
+        return []
+    except Exception as e:  # URLError, OSError, IncompleteRead, bad JSON, _NoThread
         logger.warning("Failed to fetch streams from go2rtc at %s: %s", go2rtc_url, e)
         return []
+    return [
+        {
+            'name': name,
+            'display_name': name.replace('_', ' ').replace('-', ' ').title(),
+        }
+        for name in sorted(data.keys())
+    ]
 
 
-def _register_streams_with_go2rtc(go2rtc_url, cameras):
+def _register_streams_with_go2rtc(go2rtc_url, cameras, deadline=None):
     """Register camera RTSP streams with go2rtc via its API.
 
     Registers both high and low quality streams for each camera:
@@ -79,9 +83,10 @@ def _register_streams_with_go2rtc(go2rtc_url, cameras):
     whose source URL has changed (e.g. after the RTSPS token was rotated).
     The streams are also remembered so the keeper can restore them if
     go2rtc restarts (it has no config file, so a restart forgets them).
+    ``deadline`` is as for :func:`_sync_streams`.
     """
     wanted = _remember_streams(go2rtc_url, cameras)
-    _sync_streams(go2rtc_url, wanted)
+    _sync_streams(go2rtc_url, wanted, deadline)
 
 
 def _remember_streams(go2rtc_url, cameras):
@@ -148,18 +153,44 @@ _keeper_started = False
 KEEPER_INTERVAL = 10
 
 
-def _sync_streams(go2rtc_url, wanted, require_listing=False):
+def _sync_streams(go2rtc_url, wanted, deadline=None, require_listing=False):
     """PUT every wanted stream that go2rtc is missing or has a stale source for.
 
-    Returns the number of streams registered, or None when go2rtc couldn't be
-    listed and ``require_listing`` is set.
+    ``deadline`` (a :class:`~cameras.deadline.Deadline`) is the caller's
+    wall-clock budget for all of it, listing included, shared with anything
+    else the request does with go2rtc; by default :data:`PAGE_STREAM_WAIT`
+    from now. A request answers without a stream rather than hang on a slow
+    companion, and never does go2rtc I/O in its own thread (a socket timeout
+    is per read, not wall clock): the listing and the PUTs run on
+    :data:`_PUT_POOL` and the request waits on them until the deadline.
+    What it gives up on still finishes in the background. Only the keeper (a
+    background thread) passes :data:`~cameras.deadline.NEVER`, to wait for all.
+
+    Returns the number of streams to register, or None when go2rtc couldn't
+    be listed (in time) and ``require_listing`` is set.
     """
+    deadline = deadline or Deadline(PAGE_STREAM_WAIT)
+    listing = _listing(go2rtc_url, deadline)
     try:
-        req = urllib.request.Request(f'{go2rtc_url}/api/streams')
-        with urllib.request.urlopen(req, timeout=5) as response:
-            listing = json.loads(response.read())
-        existing, busy = _stream_sources(listing), _busy_streams(listing)
-    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        listing.result(timeout=deadline.left())
+    except FutureTimeout:
+        # Out of time: register from the listing when it arrives, without us.
+        listing.add_done_callback(
+            lambda f: _register_missing(go2rtc_url, wanted, f, deadline, require_listing))
+        return None if require_listing else 0
+    except Exception:
+        pass  # _register_missing reads the failure
+    return _register_missing(go2rtc_url, wanted, listing, deadline, require_listing)
+
+
+def _register_missing(go2rtc_url, wanted, listing, deadline, require_listing):
+    try:
+        data = listing.result(timeout=0)
+        existing, busy = _stream_sources(data), _busy_streams(data)
+    except _NoThread:
+        return None  # no thread to list with: the keeper registers them
+    except Exception as e:  # URLError, OSError, IncompleteRead, bad JSON...
+        logger.debug("go2rtc at %s couldn't be listed: %s", go2rtc_url, e)
         if require_listing:
             return None
         existing, busy = {}, set()
@@ -171,10 +202,131 @@ def _sync_streams(go2rtc_url, wanted, require_listing=False):
         if name not in existing
         or (name not in busy and not {_strip_fragment(s) for s in _as_sources(srcs)} <= existing[name])
     ]
-    if to_register:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(lambda args: _put_stream(go2rtc_url, *args), to_register))
-    return len(to_register)
+    if not to_register:
+        return 0
+    return _register(go2rtc_url, to_register, deadline, since=listing.started)
+
+
+PAGE_STREAM_WAIT = 3.0  # s a request (page, pop-up, talk) waits on go2rtc (the proxy gives up at 30)
+PUT_TIMEOUT = 5
+LIST_TIMEOUT = 5
+
+
+class _NoThread(Exception):
+    """The pool had no thread for the job, and the caller may not run it itself."""
+
+
+def _listing(go2rtc_url, deadline):
+    """A Future of go2rtc's ``/api/streams``, shared by everyone asking at once.
+
+    Its ``started`` is when the listing was requested. A bounded caller never
+    lists in its own thread; with no thread to spare the Future fails with
+    :class:`_NoThread`. The keeper (``NEVER``) lists inline then.
+    """
+    with _put_lock:
+        future = _list_inflight.get(go2rtc_url)
+        mine = future is None
+        if mine:
+            future = _list_inflight[go2rtc_url] = Future()
+            future.started = time.monotonic()
+    if mine and _PUT_POOL.try_submit(_list_job, go2rtc_url, future) is None:
+        if deadline.unbounded:
+            _list_job(go2rtc_url, future)
+        else:
+            _list_done(go2rtc_url, future, error=_NoThread("no thread to list go2rtc"))
+    return future
+
+
+def _list_job(go2rtc_url, future):
+    try:
+        req = urllib.request.Request(f'{go2rtc_url}/api/streams')
+        with urllib.request.urlopen(req, timeout=LIST_TIMEOUT) as response:
+            data = json.loads(response.read())
+    except BaseException as err:
+        _list_done(go2rtc_url, future, error=err)
+    else:
+        _list_done(go2rtc_url, future, data=data)
+
+
+def _list_done(go2rtc_url, future, data=None, error=None):
+    with _put_lock:
+        if _list_inflight.get(go2rtc_url) is future:
+            del _list_inflight[go2rtc_url]
+    if error is not None:
+        future.set_exception(error)
+    else:
+        future.set_result(data)
+
+
+def _register(go2rtc_url, items, deadline, since=None):
+    """PUT ``items`` [(name, sources)], one PUT per stream however many
+    callers want it at once, and wait for them until ``deadline``.
+
+    ``since`` is when the listing that found them missing was taken: a
+    stream whose PUT finished after that isn't missing, it's newer than the
+    listing. That check and the reservation of the PUT are one critical
+    section, so no PUT can finish between them (review of 3a3e809, item 1).
+    Returns how many of them still needed registering.
+    """
+    futures, mine = [], []
+    with _put_lock:
+        for name, srcs in items:
+            key = (go2rtc_url, name, _as_sources(srcs))
+            if since is not None and _put_finished.get(key, -1) >= since:
+                continue
+            future = _put_inflight.get(key)
+            if future is None:
+                future = _put_inflight[key] = Future()
+                mine.append((key, name, srcs, future))
+            futures.append(future)
+    for key, name, srcs, future in mine:
+        if _PUT_POOL.try_submit(_put_job, go2rtc_url, key, name, srcs, future) is None:
+            if deadline.unbounded:
+                _put_job(go2rtc_url, key, name, srcs, future)  # the keeper's own thread
+            else:
+                # No thread to spare, and a request doesn't do go2rtc I/O
+                # itself: the keeper registers it (it's remembered in _wanted).
+                _put_done(key, future, ok=False)
+    futures_wait(futures, timeout=deadline.left())
+    return len(futures)
+
+
+def _put_job(go2rtc_url, key, name, srcs, future):
+    ok = False
+    try:
+        ok = _put_stream(go2rtc_url, name, srcs) is not False
+    except Exception:
+        logger.exception("Registering stream %s failed", name)
+    finally:
+        _put_done(key, future, ok)
+
+
+PUT_FINISHED_KEEP = 300  # s a finished PUT is remembered against stale listings
+
+
+def _put_done(key, future, ok):
+    now = time.monotonic()
+    with _put_lock:
+        if _put_inflight.get(key) is future:
+            del _put_inflight[key]
+        if ok:
+            _put_finished[key] = now
+            if len(_put_finished) > 256:
+                for old in [k for k, at in _put_finished.items() if now - at > PUT_FINISHED_KEEP]:
+                    del _put_finished[old]
+    if not future.done():
+        future.set_result(None)
+
+
+_put_lock = threading.Lock()
+_put_inflight = {}   # (go2rtc url, name, sources) -> Future of its one PUT
+_put_finished = {}   # (go2rtc url, name, sources) -> monotonic time its last PUT succeeded
+_list_inflight = {}  # go2rtc url -> Future of its one listing (.started)
+
+
+# One shared pool for every page load and the keeper: a burst of page loads
+# after a go2rtc restart used to start 8 threads each (#118 stress run).
+_PUT_POOL = Pool(4, thread_name_prefix="go2rtc-put")
 
 
 def keep_streams_once():
@@ -186,7 +338,7 @@ def keep_streams_once():
     with _keeper_lock:
         snapshot = {url: dict(streams) for url, streams in _wanted.items()}
     for go2rtc_url, wanted in snapshot.items():
-        n = _sync_streams(go2rtc_url, wanted, require_listing=True)
+        n = _sync_streams(go2rtc_url, wanted, NEVER, require_listing=True)
         if n:
             logger.warning("go2rtc at %s was missing %d stream(s); re-registered", go2rtc_url, n)
 
@@ -244,30 +396,33 @@ def _as_sources(srcs):
     return (srcs,) if isinstance(srcs, str) else tuple(srcs)
 
 
-def _put_stream(go2rtc_url, name, srcs):
-    """Register a single stream (with one or more sources) with go2rtc."""
+def _put_stream(go2rtc_url, name, srcs, timeout=PUT_TIMEOUT):
+    """Register a single stream (with one or more sources) with go2rtc; False if it failed."""
     try:
         query = '&'.join(
             'src=' + urllib.parse.quote(s, safe='') for s in _as_sources(srcs)
         )
         url = f"{go2rtc_url}/api/streams?name={name}&{query}"
         req = urllib.request.Request(url, method='PUT', data=b'')
-        with urllib.request.urlopen(req, timeout=5):
+        with urllib.request.urlopen(req, timeout=timeout):
             pass
     except urllib.error.HTTPError as e:
         # go2rtc creates the stream in memory, then fails to persist it
         # because the companion runs without a config file.
         body = e.read().decode('utf-8', 'replace')
         if e.code == 400 and 'config file disabled' in body:
-            return
+            return True
         logger.warning(
             "Failed to register stream %s with go2rtc: %s %s",
             name, e, body.strip(),
         )
+        return False
     except (urllib.error.URLError, OSError) as e:
         logger.warning(
             "Failed to register stream %s with go2rtc: %s", name, e,
         )
+        return False
+    return True
 
 
 # Sites with at least this many cameras get a large "hero" tile.
@@ -290,76 +445,20 @@ def _with_hero(streams):
 
 
 POSTER_W = 640
-# Cameras page blur (issue #118): at most this many tiles convert inline, and
-# conversions stop once this much time has gone (the rest load the fallback).
-INLINE_MAX_TILES = 12
-INLINE_BUDGET_S = 0.020
 
 
-def _data_uri(data):
-    return 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
-
-
-def _in_window(fetched_wall, window):
-    """May a still fetched at ``fetched_wall`` be shown to a viewer limited to ``window``?
-
-    A guest limited to "since X" mustn't see a still from before X, even live.
-    A still whose fetch time is unknown is denied when there's a window.
-    """
-    if window is None:
-        return True
-    return fetched_wall is not None and fetched_wall >= window.timestamp()
-
-
-def _inline_posters(streams, request, arm='blur'):
+def _inline_posters(streams):
     """Embed cached posters so they paint with the page.
 
     A separate request for each still lands a few hundred ms after the
     page, often after the stream's first frame is due, and the card is
-    black until then.
-
-    ``blur`` (the default, issue #118): a tiny blurred copy of the cached
-    live still (like the pop-up's, #109), never the still itself. Tiles
-    without one load ``?live=blur`` after the page; none that would show a
-    guest a still from before their window. ``sharp`` is b18's poster (the
-    640 px still, for the A/B only); ``none`` has no posters.
+    black until then. Uncached stills fall back to the snapshot URL.
     """
-    if arm == 'none':
-        return
-    window = None if policy.is_admin(request) else policy.event_window(request)
-    since = window.timestamp() if window is not None else None
-    if arm == 'sharp':
-        # b18's still, under the same rules as the blur: fresh, inside the
-        # viewer's window, and a JPEG (anything else isn't a camera still).
-        for stream in streams:
-            if stream.get('camera_id'):
-                meta = frames.live_peek_meta((stream['camera_id'], POSTER_W))
-                if meta and _in_window(meta[1], window) and meta[0][:3] == b'\xff\xd8\xff':
-                    stream['poster'] = _data_uri(meta[0])
-        return
-    start = time.monotonic()
-    converted = 0
     for stream in streams:
-        if not stream.get('camera_id'):
-            continue
-        stream['poster_kind'] = 'fallback'
-        if converted >= INLINE_MAX_TILES or time.monotonic() - start > INLINE_BUDGET_S:
-            continue
-        key = (stream['camera_id'], POSTER_W)
-        # The window check and the bytes come from one cache entry (no gap
-        # for a refresh between them).
-        data, status = frames.live_derive(key, 'blur', frames.blurred, since=since)
-        if status == 'missing':
-            continue  # the ?live=blur fallback fetches it (once, however many ask)
-        if status == 'window':
-            stream['poster_kind'] = 'none'
-            continue
-        converted += 1
-        if data:
-            stream['poster'] = _data_uri(data)
-            stream['poster_kind'] = 'inline'
-        elif status == 'failed':
-            stream['poster_kind'] = 'none'  # the fallback would fail the same way
+        if stream.get('camera_id'):
+            data = frames.live_peek((stream['camera_id'], POSTER_W))
+            if data:
+                stream['poster'] = 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
 
 
 def _cached_poster(camera_id):
@@ -373,7 +472,7 @@ def _cached_poster(camera_id):
     key = (camera_id, POSTER_W)
     data = frames.live_derived(key, 'blur', frames.blurred)
     if data:
-        return _data_uri(data)
+        return 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
     if frames.live_peek(key) is not None:
         return None  # cached but the blur failed or is busy: black, no refetch
     frames.live_warm(key, _fetch_live)  # one fetch per camera, however many ask
@@ -422,10 +521,13 @@ def camera_feed_view(request):
         talk, ptz = policy.can_talk(request), policy.can_ptz(request)
         doors = _door_names() if admin else {}
 
+        # One go2rtc budget for the whole grid, however many NVRs (review of 8fd068a).
+        _register_streams_with_go2rtc(
+            go2rtc_url, [cam for site in site_data for cam in site.get('cameras', [])],
+            Deadline(PAGE_STREAM_WAIT))
         sites = []
         for site in site_data:
             all_cameras = site.get('cameras', [])
-            _register_streams_with_go2rtc(go2rtc_url, all_cameras)
             streams = [
                 {
                     'name': cam['stream_name'],
@@ -457,7 +559,7 @@ def camera_feed_view(request):
             sites = [{'name': 'Cameras', 'streams': streams, 'hero': hero}]
     else:
         # Fallback: show streams already configured in go2rtc
-        streams, hero = _with_hero(get_go2rtc_streams(go2rtc_url))
+        streams, hero = _with_hero(get_go2rtc_streams(go2rtc_url, Deadline(PAGE_STREAM_WAIT)))
         sites = [{'name': 'Cameras', 'streams': streams, 'hero': hero}]
 
     # ?site= wins; otherwise the tab picked last (the hub reloads idle pages after updates).
@@ -466,34 +568,15 @@ def camera_feed_view(request):
 
     show_events = policy.can_see_events(request)
     window = policy.event_window(request)
-    # A/B (#118, b20 only): a valid one-use load id picks the poster arm it
-    # was minted for; without one the page is the default (blur), and
-    # nothing in the URL can change that.
-    trial_id = request.GET.get('trial') or ''
-    arm = trial.consume_load(trial_id, {
-        'role': 'admin' if admin else 'guest',
-        'show_events': show_events,
-        # What this load showed, for the harness's roster and site checks.
-        'site': _site_slug(sites[active_site]['name']) if sites else '',
-        'cams': [s['camera_id'] for s in sites[active_site]['streams'] if s.get('camera_id')] if sites else [],
-        'cache': frames.live_state(),
-    }) if trial_id else None
-    if arm is None:
-        trial_id = ''
-    else:
-        logger.info("A/B load %s: %s", trial.tag(trial_id), arm)
-    poster_arm = arm or 'blur'
     if show_events and sites:
-        _inline_posters(sites[active_site]['streams'], request, poster_arm)
+        _inline_posters(sites[active_site]['streams'])
 
-    resp = render(request, 'cameras/camera_feeds.html', {
+    return render(request, 'cameras/camera_feeds.html', {
         'sites': sites,
         'active_site': active_site,
         'watch_path': WATCH_PATH,
         'is_admin': admin,
         'show_events': show_events,
-        'poster_arm': poster_arm,
-        'trial_id': trial_id,
         # Earliest moment the events rail and scrubber may reach (ms), 0 for no limit.
         'events_from': int(window.timestamp() * 1000) if window else 0,
         'event_kinds': [(k, config.KIND_SHORT[k]) for k in config.enabled_event_kinds()],
@@ -501,12 +584,6 @@ def camera_feed_view(request):
         'keep_open': config.keep_open(),
         'video_mode': config.video_mode(),
     })
-    if 'trial' in request.GET:
-        # The load id is in this URL: never cache the page, never send the
-        # URL on as a referrer (go2rtc, Protect stills, anything it loads).
-        resp['Cache-Control'] = 'no-store'
-        resp['Referrer-Policy'] = 'no-referrer'
-    return resp
 
 
 def _forbidden():
@@ -597,51 +674,6 @@ def _fetch_live(key):
     return events.run(camera_id, lambda client: client.get_camera_snapshot(camera_id, width=width, dt=None))
 
 
-def _no_poster(why, status=204):
-    resp = HttpResponse(status=status)
-    resp['Cache-Control'] = 'no-store'
-    resp['X-Poster'] = why
-    return resp
-
-
-def _live_blur(request, camera_id):
-    """``?live=blur``: the Cameras page's cold fallback (issue #118).
-
-    Only ever the tiny blurred copy of the live still (frames.blurred), for
-    a camera the viewer sees and only with events access, like the inline
-    poster. Anything that can't give one is 204 (the tile stays dark until
-    its stream), never the still itself or a 500. Checks run before any
-    cache or Protect work.
-    """
-    if set(request.GET) != {'live'} or request.GET.get('live') != 'blur':
-        resp = JsonResponse({'error': 'live=blur takes no other parameters'}, status=400)
-        resp['Cache-Control'] = 'no-store'
-        return resp
-    known = {cam.get('camera_id') for site in get_protect_cameras() for cam in site.get('cameras', [])}
-    if camera_id not in known or not policy.can_view(request, camera_id, get_protect_cameras):
-        return _no_poster('unknown', 404)
-    if not policy.can_see_events(request) or \
-            not policy.can_see_moment(request, camera_id, timezone.now(), get_protect_cameras):
-        return _no_poster('forbidden', 403)
-    window = None if policy.is_admin(request) else policy.event_window(request)
-    since = window.timestamp() if window is not None else None
-    key = (camera_id, POSTER_W)
-    # The window check and the bytes served come from one cache entry.
-    data, status = frames.live_derive(key, 'blur', frames.blurred, wait=0.5, since=since)
-    if status == 'missing':
-        try:
-            frames.live_fetch(key, _fetch_live, wait=frames.LIVE_WAIT)
-        except frames.Busy:
-            return _no_poster('busy')
-        data, status = frames.live_derive(key, 'blur', frames.blurred, wait=0.5, since=since)
-    if not data:
-        return _no_poster(status)
-    resp = HttpResponse(data, content_type='image/jpeg')
-    resp['Cache-Control'] = 'no-store'
-    resp['X-Poster'] = 'ok'
-    return resp
-
-
 @require_GET
 def snapshot(request, camera_id):
     """A still from the recording at ``ts`` (or now).
@@ -649,8 +681,6 @@ def snapshot(request, camera_id):
     Guests only get these with events on (they're the rail's and scrubber's
     stills), for cameras they see and inside their window.
     """
-    if 'live' in request.GET:
-        return _live_blur(request, camera_id)
     dt = _parse_ts(request.GET.get('ts'))
     if not policy.can_see_events(request) or not policy.can_view(request, camera_id, get_protect_cameras):
         return _forbidden()
@@ -679,8 +709,6 @@ def snapshot(request, camera_id):
                 camera_id,
                 lambda client: client.get_camera_snapshot(camera_id, width=fetch_w, dt=dt),
             )
-    except frames.Busy:
-        return _unavailable()
     except events.WorkerUnavailable:
         return _unavailable()
     except Exception as err:
@@ -729,70 +757,6 @@ def clip(request, camera_id):
     return clips.response(request, path, 'private, max-age=3600')
 
 
-@csrf_exempt
-@require_POST
-def trial_control(request, op):
-    """The A/B harness's cache operations (#118, b20 only).
-
-    Only with the harness's control token in its header (minted by
-    ``manage.py cameras_trial mint-control``); 404 otherwise, as if absent.
-    """
-    if op not in ('state', 'reset', 'prime', 'clear') or not trial.check_control(request):
-        raise Http404
-    # ?site= (exact slug, no fallback to the first tab): the roster and the
-    # prime come from that one tab, the one the trial page loads (PR #122
-    # review 3, item 3).
-    slug = _site_slug(request.GET.get('site', ''))
-    roster = None
-    if slug:
-        tab = [s for s in get_protect_cameras() if _site_slug(s.get('name')) == slug]
-        if len(tab) != 1:
-            return JsonResponse({'error': 'unknown site'}, status=400)
-        roster = [c['camera_id'] for c in tab[0].get('cameras', []) if c.get('camera_id')]
-    if op == 'reset':
-        frames.live_reset_derived()
-    elif op == 'clear':
-        frames.live_clear()
-    elif op == 'prime':
-        if roster is None:
-            return JsonResponse({'error': 'site required'}, status=400)
-        primed = {}
-        for cid in roster:
-            try:
-                primed[cid] = bool(frames.live_refresh((cid, POSTER_W), _fetch_live, wait=10))
-            except frames.Busy:
-                primed[cid] = False
-        return JsonResponse({'site': slug, 'roster': roster, 'primed': primed,
-                             'state': frames.live_state()})
-    out = frames.live_state()
-    if roster is not None:
-        out = {**out, 'site': slug, 'roster': roster}
-    return JsonResponse(out)
-
-
-@require_POST
-def trial_report(request):
-    """One A/B load's report (#118, b20 only): once per load id, within 60 s of its load."""
-    if len(request.body) > trial.MAX_REPORT_BYTES:
-        return JsonResponse({'error': 'too big'}, status=400)
-    try:
-        raw = trial.parse_report(request.body)
-    except ValueError:  # bad JSON, or NaN/Infinity
-        return JsonResponse({'error': 'bad json'}, status=400)
-    report = trial.clean_report(raw)
-    if report is None:
-        return JsonResponse({'error': 'bad report'}, status=400)
-    token = raw.get('trial')
-    got = trial.consume_report(token) if isinstance(token, str) else None
-    if got is None:
-        raise Http404
-    arm, info = got
-    trial.append_report({'tag': trial.tag(token), 'arm': arm, 'at': round(time.time(), 3),
-                         'load': info, **report})
-    logger.info("A/B report %s: %s, %d tiles", trial.tag(token), arm, len(report['tiles']))
-    return JsonResponse({'ok': True})
-
-
 @xframe_options_sameorigin
 @require_GET
 def popup(request, camera_id):
@@ -809,7 +773,7 @@ def popup(request, camera_id):
             break
     if camera is None:
         raise Http404
-    _register_streams_with_go2rtc(config.go2rtc_url(), [camera])
+    _register_streams_with_go2rtc(config.go2rtc_url(), [camera], Deadline(PAGE_STREAM_WAIT))
     # The pop-up opens on a blurred stand-in, never a sharp stale still: in an
     # A/B on the UC Display the blur cost nothing against black, and the old
     # sharp still was ~90 ms slower to live video (issue #109). ?poster=none
@@ -859,7 +823,7 @@ def talk_prepare(request):
     source = talkback_source(cam['talkback'])
     with _keeper_lock:
         _wanted.setdefault(go2rtc_url, {})[name] = source
-    _sync_streams(go2rtc_url, {name: source})
+    _sync_streams(go2rtc_url, {name: source}, Deadline(PAGE_STREAM_WAIT))
     from .routing import issue_talk
     return JsonResponse({'stream': issue_talk(name), 'port': _page_port(request)})
 
