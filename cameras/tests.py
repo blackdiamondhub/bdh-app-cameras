@@ -564,7 +564,7 @@ class CameraFeedViewWithProtectTests(TestCase):
 
         self.client.get("/cameras/")
 
-        mock_register.assert_called_once_with('http://localhost:1984', cameras)
+        mock_register.assert_called_once_with('http://localhost:1984', cameras, ANY)
 
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
@@ -1687,7 +1687,7 @@ class TalkPrepareViewTests(TestCase):
         self.assertEqual(redeem_talk(body['stream']), 'front_door_talk')
         source = 'talkback:rtp://192.168.1.135:7004?codec=opus&rate=24000'
         self.assertEqual(self.wanted['http://h:11900']['front_door_talk'], source)
-        self._sync_streams.assert_called_once_with('http://h:11900', {'front_door_talk': source})
+        self._sync_streams.assert_called_once_with('http://h:11900', {'front_door_talk': source}, ANY)
 
     @patch('cameras.views.refresh_talkback', return_value=None)
     def test_unavailable_is_404(self, mock_refresh):
@@ -2129,9 +2129,10 @@ class MultiSiteTabTests(TestCase):
 
         self.client.get("/cameras/")
 
-        self.assertEqual(mock_register.call_count, 2)
-        mock_register.assert_any_call('http://localhost:1984', cams1)
-        mock_register.assert_any_call('http://localhost:1984', cams2)
+        # Once for the whole grid, on one go2rtc budget (review of 8fd068a).
+        from cameras.deadline import Deadline
+        mock_register.assert_called_once_with('http://localhost:1984', cams1 + cams2, ANY)
+        self.assertIsInstance(mock_register.call_args.args[2], Deadline)
 
 
 # --- Selenium smoke tests ---
@@ -7001,6 +7002,175 @@ class ProtectSingleFlightTests(SimpleTestCase):
         self.assertEqual(again.call_count, 2)
 
 
+@override_settings(**protect_settings(BURST_SITES))
+class ProtectDeadlineAndPublishTests(SimpleTestCase):
+    """One deadline per caller, single flight under bad timing, and one place
+    that publishes a refresh (review of 8fd068a, items 2-4)."""
+
+    def setUp(self):
+        from cameras import protect_api
+        self.protect_api = protect_api
+        clear_cache()
+        self.addCleanup(clear_cache)
+        self.remember = self._patch("cameras.protect_api.config.remember_detections")
+        self.release = __import__("threading").Event()
+        self.addCleanup(self._idle)
+        self.addCleanup(self.release.set)
+
+    def _patch(self, *args, **kwargs):
+        # Not patch.stopall: that also stops the module's protect_sites patch.
+        p = patch(*args, **kwargs)
+        started = p.start()
+        self.addCleanup(p.stop)
+        return started
+
+    def _idle(self):
+        import threading
+        # Time-based: the tests patch nothing in time, but keep it like the others.
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            if self.protect_api._flight is None:
+                threading.Event().wait(0.05)  # an inline refresh's site fetch, released
+                return
+            threading.Event().wait(0.01)
+        self.fail("the Protect refresh never finished")
+
+    @staticmethod
+    def _cams(host):
+        return [{"name": "A", "stream_name": f"{host}_a", "camera_id": f"{host}-a",
+                 "detections": {"supported": ["person"], "enabled": ["person"]}}]
+
+    def test_inline_refresh_keeps_the_callers_deadline(self):
+        # A North-only refresh is running; a caller missing South too waits it
+        # out, then has no thread and refreshes South inline: on what's left
+        # of its own budget, not a fresh one.
+        import threading
+        from django.core.cache import cache
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        wait = 0.4
+        self._patch("cameras.protect_api.REFRESH_WAIT", wait)
+        cache.set(f"{CACHE_KEY_PREFIX}10.9.0.2", self._cams("10.9.0.2"), 60)
+        entered = threading.Event()
+
+        def fetch(host, api_key, name):
+            if host == "10.9.0.1":
+                entered.set()
+                time.sleep(0.3)
+            else:
+                self.release.wait(2)  # South is slow
+            return self._cams(host), True
+
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        a = threading.Thread(target=get_protect_cameras, name="caller-A")
+        a.start()
+        self.assertTrue(entered.wait(5))
+        cache.delete(f"{CACHE_KEY_PREFIX}10.9.0.2")
+        with patch("cameras.protect_api._REFRESHER", MagicMock(**{"try_submit.return_value": None})):
+            t0 = time.monotonic()
+            sites = get_protect_cameras()
+            took = time.monotonic() - t0
+        self.release.set()
+        a.join(5)
+        self.assertEqual([s["ok"] for s in sites], [True, False])
+        self.assertLess(took, wait + 0.12, f"waited {took:.2f}s on a {wait}s budget")
+
+    def test_failure_that_starts_during_the_scan_answers_the_caller(self):
+        # B reads "nothing in flight", then stalls in its cache scan while A
+        # starts a refresh that fails. B takes that failure rather than fetch
+        # again; C, arriving after, does try again.
+        import threading
+        from cameras import protect_api
+        calls = []
+        stalled, a_done = threading.Event(), threading.Event()
+        real_cache = protect_api.django_cache
+        held = []
+
+        class StallingCache:
+            def get(self, key, *a, **kw):
+                if threading.current_thread().name == "caller-B" and not held:
+                    held.append(key)
+                    stalled.set()
+                    a_done.wait(5)
+                return real_cache.get(key, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_cache, name)
+
+        def fetch(host, api_key, name):
+            calls.append(host)
+            return None, False
+
+        out = {}
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        self._patch("cameras.protect_api.django_cache", StallingCache())
+        b = threading.Thread(target=lambda: out.setdefault("B", get_protect_cameras()), name="caller-B")
+        b.start()
+        self.assertTrue(stalled.wait(5))
+        self.assertIsNone(protect_api._flight)  # B arrived with nothing in flight
+        out["A"] = get_protect_cameras()
+        a_done.set()
+        b.join(5)
+        self.assertEqual(sorted(calls), ["10.9.0.1", "10.9.0.2"],
+                         "B's scan overlapped A's failed refresh: it must take that answer")
+        self.assertEqual([s["ok"] for s in out["B"]], [False, False])
+        calls.clear()
+        get_protect_cameras()
+        self.assertEqual(sorted(calls), ["10.9.0.1", "10.9.0.2"])
+
+    def test_refresh_publishes_detections_after_its_caller_gave_up(self):
+        import threading
+        self._patch("cameras.protect_api.REFRESH_WAIT", 0.2)
+        fetched = threading.Event()
+
+        def fetch(host, api_key, name):
+            time.sleep(0.5)
+            fetched.set()
+            return self._cams(host), True
+
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex", side_effect=fetch)
+        sites = get_protect_cameras()
+        self.assertEqual([s["ok"] for s in sites], [False, False])  # it gave up waiting
+        self._idle()
+        self.assertEqual(sorted(c.args[1][0]["camera_id"] for c in self.remember.call_args_list),
+                         ["10.9.0.1-a", "10.9.0.2-a"], "the refresh dropped the detections")
+        self.assertEqual([s["ok"] for s in get_protect_cameras()], [True, True])  # and cached them
+
+    def test_cleared_cache_isnt_refilled_by_an_old_refresh(self):
+        # The refresh passes its "still current" check, pauses, and
+        # clear_cache() runs before it writes: the cache stays clear.
+        import threading
+        from cameras import protect_api
+        from cameras.protect_api import CACHE_KEY_PREFIX
+        real_cache = protect_api.django_cache
+        in_set, go = threading.Event(), threading.Event()
+
+        class PausingCache:
+            def set(self, *a, **kw):
+                if threading.current_thread().name.startswith("protect-") and not in_set.is_set():
+                    in_set.set()
+                    go.wait(5)
+                return real_cache.set(*a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(real_cache, name)
+
+        self._patch("cameras.protect_api._fetch_cameras_from_site_ex",
+                    side_effect=lambda host, k, n: (self._cams(host), True))
+        self._patch("cameras.protect_api.django_cache", PausingCache())
+        caller = threading.Thread(target=get_protect_cameras)
+        caller.start()
+        self.assertTrue(in_set.wait(5))
+        cleared = threading.Thread(target=clear_cache)
+        cleared.start()
+        time.sleep(0.1)  # clear_cache has run, or is waiting for the publish
+        go.set()
+        cleared.join(5)
+        caller.join(5)
+        self.assertFalse(cleared.is_alive())
+        for host in ("10.9.0.1", "10.9.0.2"):
+            self.assertIsNone(real_cache.get(f"{CACHE_KEY_PREFIX}{host}"), f"{host} refilled after the clear")
+
+
 class TrialCleanupTests(SimpleTestCase):
     """b21 removes what b20's blur trial left in the data dir (#118)."""
 
@@ -7075,7 +7245,7 @@ class Go2rtcDeadlineTests(SimpleTestCase):
     def _settle(self):
         # PUTs outlive the page load that asked for them; let them finish.
         for _ in range(500):
-            if not getattr(self.views, "_put_inflight", {}):
+            if not getattr(self.views, "_put_inflight", {}) and not getattr(self.views, "_list_inflight", {}):
                 break
             time.sleep(0.01)
         time.sleep(0.05)
@@ -7130,19 +7300,118 @@ class Go2rtcDeadlineTests(SimpleTestCase):
             self.assertLess(max(took), self.WAIT + 0.5, f"page loads waited {max(took):.1f}s")
             self._settle()
 
-    def test_no_thread_inline_puts_respect_the_deadline(self):
-        timeouts = []
-
-        def put(go2rtc_url, name, srcs, timeout=5, **kw):
-            timeouts.append(timeout)
-            time.sleep(min(timeout, 1.0))
-        with patch("cameras.views.urllib.request.urlopen", return_value=self._listing()), \
-                patch("cameras.views._put_stream", side_effect=put), _ThreadBudget(0):
+    def test_no_thread_no_go2rtc_io_in_the_request(self):
+        # With no thread to spare a request doesn't list or PUT in its own
+        # thread (a socket timeout is per read, not wall clock); the keeper,
+        # a background thread, registers what it remembered.
+        urlopen = MagicMock(return_value=self._listing())
+        with patch("cameras.views.urllib.request.urlopen", urlopen), \
+                patch("cameras.views._put_stream", return_value=True) as put, \
+                patch("cameras.views._seed_from_protect"), _ThreadBudget(0):
             t0 = time.monotonic()
             _register_streams_with_go2rtc(self.URL, self.CAMS)
             took = time.monotonic() - t0
-        self.assertLess(took, self.WAIT + 0.3, f"inline PUTs took {took:.1f}s")
-        self.assertTrue(timeouts and all(t <= self.WAIT for t in timeouts), timeouts)
+            self.assertEqual((urlopen.call_count, put.call_count), (0, 0))
+            self.assertIn("front_door", self.views._wanted[self.URL])
+            self.views.keep_streams_once()
+        self.assertLess(took, 0.1, f"the request waited {took:.2f}s")
+        self.assertEqual(sorted(c.args[1] for c in put.call_args_list), ["front_door", "front_door_low"])
+
+    def test_listing_is_wall_clock_bounded(self):
+        # A companion that trickles its listing a byte at a time never trips
+        # a per-read socket timeout; the request still answers on time.
+        server = _TrickleGo2rtc(seconds=2.0)
+        self.addCleanup(server.close)
+        t0 = time.monotonic()
+        _register_streams_with_go2rtc(server.url, self.CAMS)
+        took = time.monotonic() - t0
+        self.assertLess(took, self.WAIT + 0.3, f"a trickled listing held the request {took:.2f}s")
+
+    def test_stale_listing_doesnt_put_a_registered_stream_again(self):
+        # B's listing started while A's PUT was in flight and came back after
+        # it finished: the streams aren't in it, but they aren't missing.
+        import threading
+        listings, puts = [], []
+        put_go, b_listing = threading.Event(), threading.Event()
+
+        def urlopen(req, timeout=None):
+            listings.append(time.monotonic())
+            if len(listings) == 2:
+                b_listing.wait(5)  # B's listing is slow
+            return self._listing()
+
+        def put(go2rtc_url, name, srcs, **kw):
+            puts.append(name)
+            put_go.wait(5)
+            return True
+
+        def until(cond):
+            for _ in range(500):
+                if cond():
+                    return
+                time.sleep(0.01)
+            self.fail("timed out")
+        with patch("cameras.views.urllib.request.urlopen", side_effect=urlopen), \
+                patch("cameras.views._put_stream", side_effect=put), \
+                patch("cameras.views.PAGE_STREAM_WAIT", 3.0):
+            a = threading.Thread(target=_register_streams_with_go2rtc, args=(self.URL, self.CAMS))
+            a.start()
+            until(lambda: len(puts) == 2)  # A's PUTs are in flight
+            b = threading.Thread(target=_register_streams_with_go2rtc, args=(self.URL, self.CAMS))
+            b.start()
+            until(lambda: len(listings) == 2)  # B is listing
+            put_go.set()
+            a.join(5)
+            b_listing.set()
+            b.join(5)
+            self._settle()
+        self.assertEqual(sorted(puts), ["front_door", "front_door_low"], "B registered them again")
+
+
+class _TrickleGo2rtc:
+    """A loopback go2rtc that sends its stream listing one byte at a time
+    over ``seconds`` and answers anything else at once."""
+
+    def __init__(self, seconds):
+        import socket
+        import threading
+        self.seconds = seconds
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        self.closed = threading.Event()
+        threading.Thread(target=self._serve, name="burst-trickle", daemon=True).start()
+
+    def _serve(self):
+        import threading
+        while not self.closed.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._answer, args=(conn,), name="burst-trickle-conn", daemon=True).start()
+
+    def _answer(self, conn):
+        with conn:
+            try:
+                head = conn.recv(65536).decode("latin-1")
+                if head.startswith("GET /api/streams"):
+                    body = b"{" + b" " * 38 + b"}"
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
+                    for i in range(len(body)):
+                        if self.closed.wait(self.seconds / len(body)):
+                            return
+                        conn.sendall(body[i:i + 1])
+                else:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed.set()
+        self.sock.close()
 
 
 class RequestStreamWaitTests(TestCase):
@@ -7185,7 +7454,7 @@ class RequestStreamWaitTests(TestCase):
 
     def _settle(self):
         for _ in range(500):
-            if not self.views._put_inflight:
+            if not self.views._put_inflight and not getattr(self.views, "_list_inflight", {}):
                 break
             time.sleep(0.01)
         time.sleep(0.05)
@@ -7220,19 +7489,46 @@ class RequestStreamWaitTests(TestCase):
         self.assertEqual(reaches & routed, set(self.REQUESTS))
 
     def test_only_the_keeper_waits_without_a_deadline(self):
+        # Every routed request makes one Deadline and passes it down; only the
+        # keeper (a background thread) passes NEVER.
         import ast
         import inspect
         from cameras import views
 
-        unbounded = []
+        unbounded, undeadlined = [], []
+        targets = {'_sync_streams', '_register_streams_with_go2rtc', 'get_go2rtc_streams'}
         for node in ast.walk(ast.parse(inspect.getsource(views))):
             if isinstance(node, ast.FunctionDef):
                 for call in ast.walk(node):
                     if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                            and call.func.id == '_sync_streams'
-                            and any(k.arg == 'wait' for k in call.keywords)):
-                        unbounded.append(node.name)
+                            and call.func.id in targets):
+                        args = [*call.args, *(k.value for k in call.keywords)]
+                        if any(isinstance(a, ast.Name) and a.id == 'NEVER' for a in args):
+                            unbounded.append(node.name)
+                        elif node.name in self.REQUESTS and not any(
+                                isinstance(a, ast.Call) and getattr(a.func, 'id', '') == 'Deadline'
+                                for a in args):
+                            undeadlined.append(node.name)
         self.assertEqual(unbounded, ['keep_streams_once'])
+        self.assertEqual(undeadlined, [], 'requests must pass their one Deadline')
+
+    def test_grid_shares_one_budget_across_nvrs(self):
+        import urllib.error
+        sites = [{'id': str(i), 'name': f'Site {i}', 'host': f'192.168.10.{i}',
+                  'cameras': [dict(self.CAM, camera_id=f'c{i}', stream_name=f'cam_{i}', talkback=None)]}
+                 for i in range(1, 5)]
+
+        def hang(req, timeout=None):
+            time.sleep(min(timeout or 30, 2))
+            raise urllib.error.URLError('timed out')
+        with patch('cameras.views.get_protect_cameras', return_value=sites), \
+                patch('cameras.views.urllib.request.urlopen', side_effect=hang):
+            t0 = time.monotonic()
+            response = self.client.get('/cameras/')
+            took = time.monotonic() - t0
+            self._settle()
+        self.assertEqual(response.status_code, 200)
+        self.assertLess(took, self.WAIT + 0.4, f'4 NVRs waited {took:.2f}s (one budget each?)')
 
     def test_slow_companion_doesnt_hold_any_request(self):
         def put(go2rtc_url, name, srcs, **kw):

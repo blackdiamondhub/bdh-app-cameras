@@ -15,6 +15,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout, as_completed, wait as futures_wait
 
 import requests
@@ -23,6 +24,7 @@ import urllib3
 from django.core.cache import cache as django_cache
 
 from . import config
+from .deadline import NEVER, Deadline
 from .pool import Pool
 
 logger = logging.getLogger(__name__)
@@ -45,12 +47,25 @@ RATE_LIMIT_BACKOFF_S = 1.0
 
 
 RETRY_AFTER_MAX = 5.0  # longest back-off honoured from a Retry-After
-_deadline = threading.local()  # .at: monotonic deadline of an inline refresh
+_deadline = threading.local()  # .current: the Deadline the work in this thread answers to
+
+
+def _current():
+    return getattr(_deadline, 'current', None) or NEVER
 
 
 def _left():
-    at = getattr(_deadline, 'at', None)
-    return None if at is None else max(0.0, at - time.monotonic())
+    return _current().left()
+
+
+def _bounded(deadline, fn, *args, **kwargs):
+    """Run ``fn`` with ``deadline`` as this thread's budget (see :func:`_request`)."""
+    prev = getattr(_deadline, 'current', None)
+    _deadline.current = deadline
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _deadline.current = prev
 
 
 def _request(method, url, **kwargs):
@@ -106,9 +121,12 @@ def get_protect_cameras():
     if not sites:
         return []
 
-    # Bound to the refresh in progress now, before the cache scan.
+    # One budget for the whole call, however many refreshes it waits on.
+    deadline = Deadline(REFRESH_WAIT)
+    # Bound, before the cache scan, to the refresh in progress now and any
+    # that start after this (review of 8fd068a, item 3).
     with _flight_lock:
-        arrived = _flight
+        arrived = _started if _flight is None else _flight.seq - 1
 
     # Separate cached vs uncached sites
     result_map = {}  # index -> site dict
@@ -132,62 +150,66 @@ def get_protect_cameras():
             to_fetch.append((i, site))
 
     if to_fetch:
-        _await_refresh(arrived, sites, to_fetch, result_map)
+        _await_refresh(arrived, deadline, to_fetch, result_map)
     return [result_map[i] for i in sorted(result_map)]
 
 
 # Protect refreshes (#118): one at a time, on fixed threads whatever the
 # number of NVRs or page loads: _REFRESHER runs it, _SITE_POOL lists the
 # NVRs, _CALL_POOL makes the per-camera calls (rtsps, PTZ, talkback). A
-# caller waits at most REFRESH_WAIT; the refresh carries on and caches.
+# caller waits at most REFRESH_WAIT; the refresh carries on, and it alone
+# publishes what it fetched (cache and detections), see _publish.
 SITE_WORKERS = 2
 REFRESH_WAIT = 8.0
 _REFRESHER = Pool(1, thread_name_prefix='protect-refresh')
 _SITE_POOL = Pool(SITE_WORKERS, thread_name_prefix='protect-site')
 _CALL_POOL = Pool(MAX_PARALLEL_REQUESTS, thread_name_prefix='protect-call')
 _flight_lock = threading.Lock()
-_flight = None  # Future of the refresh in progress -> {host: (cameras, complete)}
+_flight = None   # Future of the refresh in progress -> {host: (cameras, complete)}
+_started = 0     # refreshes started so far; each Future's .seq is its number
+_recent = deque(maxlen=16)  # the latest refreshes' Futures, finished or not
+_publish_lock = threading.Lock()
+_generation = 0  # bumped by clear_cache(); a refresh publishes only in its own
 
 
-def _await_refresh(arrived, sites, to_fetch, result_map):
+def _await_refresh(arrived, deadline, to_fetch, result_map):
     """Fill ``result_map`` for ``to_fetch`` from the refresh this caller is bound to.
 
-    That's the one in progress when it arrived (``arrived``, read before its
-    cache scan) if it covers the sites this caller is missing, so a refresh
-    that fails while it waits answers for it (review of c50d394, item 3).
-    Otherwise it joins a running refresh that covers them, or waits out one
-    that doesn't and starts its own. It waits REFRESH_WAIT at most in all.
+    That's the first refresh in progress when it arrived or started since
+    (``seq > arrived``, read before its cache scan) that covers the sites it
+    is missing, finished or not, so a failure that overlapped its scan
+    answers for it too. Otherwise it waits out a refresh that doesn't cover
+    them and starts its own. All within ``deadline``.
     """
-    global _flight
-    deadline = time.monotonic() + REFRESH_WAIT
+    global _flight, _started
     need = {site['host'] for _, site in to_fetch}
-    got, led = {}, set()  # host -> (cameras, complete); hosts this caller refreshed
-    flight = arrived if arrived is not None and need <= arrived.hosts else None
+    got = {}  # host -> (cameras, complete)
     while need:
-        other = leader = None
-        if flight is None:
-            with _flight_lock:
+        other = flight = None
+        leader = False
+        with _flight_lock:
+            flight = next((f for f in _recent if f.seq > arrived and f.gen == _generation
+                           and need <= f.hosts), None)
+            if flight is None:
                 if _flight is None:
+                    _started += 1
                     flight = _flight = Future()
-                    flight.hosts = frozenset(need)
+                    flight.seq, flight.gen, flight.hosts = _started, _generation, frozenset(need)
+                    _recent.append(flight)
                     leader = True
-                elif need <= _flight.hosts:
-                    flight = _flight
                 else:
                     other = _flight
-            if leader:
-                _start_refresh(flight, [site for _, site in to_fetch if site['host'] in need])
+        if leader:
+            _start_refresh(flight, [site for _, site in to_fetch if site['host'] in need], deadline)
         try:
-            fetched = (flight or other).result(timeout=max(0.0, deadline - time.monotonic()))
+            fetched = (flight or other).result(timeout=deadline.left())
         except FutureTimeout:
-            logger.warning("Protect refresh still running after %.0fs; serving without it",
+            logger.warning("Protect refresh still running after %.1fs; serving without it",
                            REFRESH_WAIT)
             break
         if flight is not None:
             for host in need & set(fetched):
                 got[host] = fetched[host]
-            if leader:
-                led |= set(fetched)
             break
         # The refresh we waited out was for other sites; what's cached now?
         for host in list(need):
@@ -197,44 +219,35 @@ def _await_refresh(arrived, sites, to_fetch, result_map):
                 need.discard(host)
     for i, site in to_fetch:
         host = site['host']
-        cameras, complete = got.get(host) or (django_cache.get(f'{CACHE_KEY_PREFIX}{host}'), False)
-        ok = cameras is not None
-        if host in led and ok and complete and site.get('id'):
-            try:
-                config.remember_detections(site['id'], cameras)
-            except Exception:
-                logger.exception("Could not store the detections for %s", host)
+        cameras = (got.get(host) or (django_cache.get(f'{CACHE_KEY_PREFIX}{host}'), False))[0]
         result_map[i] = {
             'id': site.get('id'),
             'name': site.get('name', host),
             'host': host,
             'cameras': cameras or [],
-            'ok': ok,
+            'ok': cameras is not None,
         }
 
 
-def _start_refresh(flight, sites):
-    if _REFRESHER.try_submit(_refresh, flight, sites) is None:
-        # No thread to spare: this caller refreshes, within its own wait.
-        _deadline.at = time.monotonic() + REFRESH_WAIT
-        try:
-            _refresh(flight, sites)
-        finally:
-            _deadline.at = None
+def _start_refresh(flight, sites, deadline):
+    if _REFRESHER.try_submit(_refresh, flight, sites, NEVER) is None:
+        # No thread to spare: this caller refreshes, within what's left of
+        # its own deadline (not a fresh one; review of 8fd068a, item 2).
+        _bounded(deadline, _refresh, flight, sites, deadline)
 
 
-def _refresh(flight, sites):
-    """Fetch ``sites``, cache what came back and resolve ``flight``."""
+def _refresh(flight, sites, deadline):
+    """Fetch ``sites`` within ``deadline``, publish what came back and resolve ``flight``."""
     global _flight
     t0 = time.time()
     fetched = {}
     try:
         futures = {
-            _SITE_POOL.submit(_fetch_cameras_from_site_ex, site['host'], site['api_key'],
-                              site.get('name', site['host'])): site
+            _SITE_POOL.submit(_bounded, deadline, _fetch_cameras_from_site_ex, site['host'],
+                              site['api_key'], site.get('name', site['host'])): site
             for site in sites
         }
-        done, _ = futures_wait(futures, timeout=_left())
+        done, _ = futures_wait(futures, timeout=deadline.left())
         for f in done:
             host = futures[f]['host']
             try:
@@ -242,11 +255,8 @@ def _refresh(flight, sites):
             except Exception:
                 logger.exception("Fetching cameras from %s failed", host)
                 cameras, complete = None, False
-            # Not if clear_cache() detached this refresh (the NVRs changed).
-            if cameras is not None and _flight is flight:
-                ttl = CACHE_TTL if complete else INCOMPLETE_CACHE_TTL
-                django_cache.set(f'{CACHE_KEY_PREFIX}{host}', cameras, ttl)
             fetched[host] = (cameras, complete)
+        _publish(flight, sites, fetched)
         logger.info("Fetched cameras from %d site(s) in %.1fs", len(sites), time.time() - t0)
     finally:
         with _flight_lock:
@@ -255,19 +265,44 @@ def _refresh(flight, sites):
         flight.set_result(fetched)
 
 
+def _publish(flight, sites, fetched):
+    """Cache what a refresh fetched and store its detections: the refresh's
+    job, whether or not the caller that started it is still waiting.
+
+    Under the lock clear_cache() takes, and only if the cache hasn't been
+    cleared since the refresh started, so an old refresh can't refill it.
+    """
+    with _publish_lock:
+        if flight.gen != _generation:
+            return  # clear_cache() detached it: the NVRs changed
+        for host, (cameras, complete) in fetched.items():
+            if cameras is not None:
+                ttl = CACHE_TTL if complete else INCOMPLETE_CACHE_TTL
+                django_cache.set(f'{CACHE_KEY_PREFIX}{host}', cameras, ttl)
+        for site in sites:
+            cameras, complete = fetched.get(site['host'], (None, False))
+            if cameras is not None and complete and site.get('id'):
+                try:
+                    config.remember_detections(site['id'], cameras)
+                except Exception:
+                    logger.exception("Could not store the detections for %s", site['host'])
+
+
 def clear_cache():
     """Clear the camera cache for all sites.
 
     A refresh in progress is detached: it started from the old NVR list, so
-    it neither caches nor answers callers that arrive after this.
+    it neither publishes nor answers callers that arrive after this.
     """
-    global _flight
-    with _flight_lock:
-        _flight = None
-    sites = config.protect_sites()
-    for site in sites:
-        django_cache.delete(f'{CACHE_KEY_PREFIX}{site["host"]}')
-        django_cache.delete(f'{PTZ_CACHE_KEY_PREFIX}{site["host"]}')
+    global _flight, _generation
+    with _publish_lock:
+        _generation += 1
+        with _flight_lock:
+            _flight = None
+        sites = config.protect_sites()
+        for site in sites:
+            django_cache.delete(f'{CACHE_KEY_PREFIX}{site["host"]}')
+            django_cache.delete(f'{PTZ_CACHE_KEY_PREFIX}{site["host"]}')
     logger.info("Camera cache cleared for %d sites", len(sites))
 
 
@@ -611,17 +646,17 @@ def _fetch_cameras_from_site_ex(host, api_key, site_name=None):
         if not pending:
             return cameras, complete
         # The shared, fixed call pool (#118), not one per site per refresh.
-        pool = _CALL_POOL
+        pool, deadline = _CALL_POOL, _current()
         rtsps_futures = {
-            pool.submit(_get_rtsps_url, host, api_key, cid): (cid, name, sn)
+            pool.submit(_bounded, deadline, _get_rtsps_url, host, api_key, cid): (cid, name, sn)
             for cid, name, sn, _ in pending
         }
         ptz_futures = {
-            pool.submit(_is_ptz_camera, host, api_key, cid, ctype): cid
+            pool.submit(_bounded, deadline, _is_ptz_camera, host, api_key, cid, ctype): cid
             for cid, name, sn, ctype in pending
         }
         talk_futures = {
-            pool.submit(_get_talkback, host, api_key, cid): cid
+            pool.submit(_bounded, deadline, _get_talkback, host, api_key, cid): cid
             for cid, _, _, _ in pending if audio[cid]['has_speaker']
         }
 
