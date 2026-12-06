@@ -657,6 +657,32 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 </div>
 {% endfor %}
 
+<script>
+    // The site tab picked last on this device, kept in the app origin's
+    // localStorage. Not a cookie: the hub's app proxy forwards only the app's
+    // own session/CSRF cookies, so the server never saw one, and every hub
+    // reload (after an update, a sign-in, the app restarting) reopened the
+    // first tab (#128). ?site= in the URL still wins. Runs before the streams
+    // start and the events rail renders, so they see the restored tab.
+    const SITE_KEY = 'cameras.site';
+    const siteSlug = name => (name || '').trim().toLowerCase().replace(/[ -]/g, '_');
+    (() => {
+        if (new URLSearchParams(location.search).has('site')) return;
+        let want = null;
+        try { want = localStorage.getItem(SITE_KEY); } catch (e) { return; }
+        if (!want) return;
+        const tabs = [...document.querySelectorAll('.site-tab')];
+        const tab = tabs.find(t => siteSlug(t.dataset.siteName) === want);
+        const panel = tab && document.querySelector(`.site-panel[data-site="${tab.dataset.site}"]`);
+        if (!panel || tab.classList.contains('active')) return;
+        tabs.forEach(t => {
+            t.classList.toggle('active', t === tab);
+            t.setAttribute('aria-pressed', t === tab ? 'true' : 'false');
+        });
+        document.querySelectorAll('.site-panel').forEach(p => p.classList.toggle('active', p === panel));
+    })();
+</script>
+
 {% if show_events %}
 <aside class="ev-rail" aria-label="Camera events">
     <div class="ev-rail-head"><h2>LAST 24 HOURS</h2><span class="ev-count"></span><button type="button" class="ev-toggle" aria-label="Collapse events" aria-expanded="true"><i class="fas fa-chevron-right"></i></button></div>
@@ -1512,9 +1538,9 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         tab.addEventListener('click', () => {
             const siteIdx = tab.dataset.site;
 
-            // Remember the tab, so the hub's idle reload after an update reopens it.
-            const slug = (tab.dataset.siteName || '').trim().toLowerCase().replace(/[ -]/g, '_');
-            if (slug) document.cookie = `cameras_site=${encodeURIComponent(slug)}; path=/; max-age=31536000; SameSite=Lax`;
+            // Remember the tab on this device, so any reload reopens it (#128).
+            const slug = siteSlug(tab.dataset.siteName);
+            if (slug) { try { localStorage.setItem(SITE_KEY, slug); } catch (e) {} }
 
             // Stop streams on the currently active panel
             const oldPanel = document.querySelector('.site-panel.active');

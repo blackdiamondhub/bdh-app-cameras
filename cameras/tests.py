@@ -2064,21 +2064,32 @@ class MultiSiteTabTests(TestCase):
             self.assertEqual(response.context['active_site'], expected, query)
             self.assertIn(f'class="site-tab active" data-site="{expected}"', response.content.decode())
 
+    def test_hub_proxy_model_keeps_only_the_apps_own_cookies(self):
+        """hub_proxy_cookies() (the reload tests' model of the hub's app proxy)
+        lets the session and CSRF cookies through and nothing else (#128)."""
+        from django.conf import settings
+        from django.test import RequestFactory
+
+        header = f'{settings.SESSION_COOKIE_NAME}=s; cameras_site=mercer_island; {settings.CSRF_COOKIE_NAME}=c'
+        with hub_proxy_cookies():
+            request = RequestFactory().get('/cameras/', HTTP_COOKIE=header)
+            self.assertEqual(request.COOKIES, {settings.SESSION_COOKIE_NAME: 's', settings.CSRF_COOKIE_NAME: 'c'})
+        self.assertIn('cameras_site', RequestFactory().get('/cameras/', HTTP_COOKIE=header).COOKIES)
+
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
-    def test_reload_reopens_the_last_picked_tab(self, mock_cameras, mock_register):
-        """The hub reloads idle pages after updates; the tab picked last (cookie) reopens,
-        ?site= still wins, and a stale cookie falls back to the first tab."""
+    def test_tabs_carry_the_site_names_the_page_restores_by(self, mock_cameras, mock_register):
+        """The page reopens the tab picked last by its site name (localStorage),
+        so each tab carries its name; the server picks only from ?site=."""
         mock_cameras.return_value = [
             {'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
             {'name': 'Mercer Island', 'host': '192.168.1.26', 'cameras': []},
         ]
-        for cookie, query, expected in [('mercer_island', '', 1), ('mercer_island', '?site=sun_peaks', 0),
-                                        ('gone', '', 0)]:
-            self.client.cookies['cameras_site'] = cookie
-            response = self.client.get("/cameras/" + query)
-            self.assertEqual(response.context['active_site'], expected, (cookie, query))
-        self.assertIn('data-site-name="Mercer Island"', response.content.decode())
+        content = self.client.get("/cameras/").content.decode()
+        self.assertIn('data-site="0" data-site-name="Sun Peaks"', content)
+        self.assertIn('data-site="1" data-site-name="Mercer Island"', content)
+        self.assertIn("localStorage.getItem(SITE_KEY)", content)
+        self.assertNotIn("document.cookie", content)
 
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
@@ -2148,6 +2159,25 @@ def _go2rtc_available():
             return True
     except Exception:
         return False
+
+
+def hub_proxy_cookies():
+    """Serve the live server's pages with the cookies a real hub lets through.
+
+    On a hub an app is reached only through the hub's app proxy, which forwards
+    the app's own session and CSRF cookies and drops every other one
+    (BlackDiamondHub broker/proxy.py ``app_cookies``). A page that keeps state
+    in its own cookie works against the bare live server and not on a hub
+    (#128), so tests of state that must survive a reload run behind this.
+    """
+    from django.conf import settings
+    from django.core.handlers.wsgi import WSGIRequest
+    from django.http import parse_cookie
+
+    def cookies(request):
+        keep = {settings.SESSION_COOKIE_NAME, settings.CSRF_COOKIE_NAME}
+        return {k: v for k, v in parse_cookie(request.META.get('HTTP_COOKIE', '')).items() if k in keep}
+    return patch.object(WSGIRequest, 'COOKIES', property(cookies))
 
 
 class WebsocketFront:
@@ -2501,7 +2531,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.driver.get(f'{self.live_server_url}/no-such-page/')  # any page on the origin
         self.driver.execute_script(
             "document.cookie = 'cameras_site=second_site; path=/; max-age=3600';"
-            "localStorage.setItem('cameras.onlyStreams', 'x');")
+            "localStorage.setItem('cameras.onlyStreams', 'x');"
+            "localStorage.setItem('cameras.site', 'second_site');")
         self.driver.get('about:blank')
         self.setUp()
         self.assertEqual(self.driver.execute_cdp_cmd('Network.getAllCookies', {})['cookies'], [])
@@ -2540,8 +2571,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             )
             self.assertEqual(el.get_attribute('data-fallback-mode'), 'mse')
 
-    def test_reload_keeps_the_picked_site_tab(self):
-        """The hub reloads idle pages after an update; the site tab picked before it stays open."""
+    def test_picked_site_tab_survives_every_reload_and_refresh(self):
+        """The class of #128: a background reload or refresh must not reset the
+        user's site tab. Served as a real hub serves it (only the app's own
+        cookies get through), the tab picked last stays open across each path
+        that reloads or refreshes the page; an explicit ?site= still wins."""
+        from selenium.common.exceptions import TimeoutException
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
 
@@ -2549,19 +2584,86 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             {'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
             {'name': 'Mercer Island', 'host': '192.168.1.26', 'cameras': []},
         ]
-        active = "return document.querySelector('.site-tab.active')?.dataset.site"
-        with patch('cameras.policy.is_admin', return_value=True), \
+        page = f'{self.live_server_url}/cameras/'
+
+        def shown(doc='document'):
+            js = (f"const d = {doc}; return d && d.readyState === 'complete' && "
+                  "[d.querySelector('.site-tab.active')?.dataset.site, "
+                  "d.querySelector('.site-panel.active')?.dataset.site, "
+                  "d.querySelectorAll('.site-tab.active').length, "
+                  "d.querySelectorAll('.site-panel.active').length]")
+            return self.driver.execute_script(js)
+
+        def assert_tab(expected, why, doc='document'):
+            want = [expected, expected, 1, 1]
+            try:
+                WebDriverWait(self.driver, 10).until(lambda d: shown(doc) == want)
+            except TimeoutException:
+                pass  # the assertion below says what was shown instead
+            self.assertEqual(shown(doc), want, why)
+
+        def framed():
+            # The hub's app shell (broker/templates/broker/shell.html): a host
+            # page that loads the app in an iframe, re-created on every load.
+            self.driver.get(f'{self.live_server_url}/no-such-page/')
+            self.driver.execute_script(
+                "const f = document.createElement('iframe');"
+                "f.src = arguments[0]; document.body.replaceChildren(f);", page)
+
+        with hub_proxy_cookies(), \
+                patch('cameras.policy.is_admin', return_value=True), \
                 patch('cameras.config.protect_sites', return_value=[{'name': s['name']} for s in sites]), \
                 patch('cameras.views.get_protect_cameras', return_value=sites), \
                 patch('cameras.views._register_streams_with_go2rtc'):
-            self.driver.get(f'{self.live_server_url}/cameras/')
-            self.assertEqual(self.driver.execute_script(active), '0')
+            self.driver.get(page)
+            assert_tab('0', 'a device that never picked a tab opens the first')
             self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="1"]').click()
-            WebDriverWait(self.driver, 5).until(lambda d: d.execute_script(active) == '1')
-            self.driver.refresh()
+            assert_tab('1', 'tapped')
+
+            # In-page refreshes: the events rail and push resync, stream
+            # reconnects, fullscreen exit, the screen waking.
+            self.driver.execute_script(
+                "document.dispatchEvent(new Event('visibilitychange'));"
+                "document.dispatchEvent(new Event('fullscreenchange'));"
+                "window.dispatchEvent(new Event('pageshow'));"
+                "window.dispatchEvent(new Event('online'));"
+                "window.dispatchEvent(new Event('focus'));")
+            time.sleep(1)
+            assert_tab('1', 'in-page refresh events')
+
+            # The hub's update, sign-in and remote reloads: location.reload().
+            self.driver.execute_script("location.reload()")
             WebDriverWait(self.driver, 10).until(
-                lambda d: d.execute_script("return document.readyState") == 'complete')
-            self.assertEqual(self.driver.execute_script(active), '1')
+                lambda d: d.execute_script("return performance.getEntriesByType('navigation')[0]?.type")
+                == 'reload')
+            assert_tab('1', 'location.reload()')
+            self.driver.refresh()
+            assert_tab('1', 'browser refresh')
+
+            # A fresh load of the app URL (the shell's iframe, the app
+            # restarting behind the hub's "starting" page, the kiosk).
+            self.driver.get('about:blank')
+            self.driver.get(page)
+            assert_tab('1', 'fresh load')
+
+            # The shell re-creating its iframe after its own reload.
+            framed()
+            frame_doc = "document.querySelector('iframe')?.contentDocument"
+            assert_tab('1', 'in the shell iframe', frame_doc)
+            framed()
+            assert_tab('1', 'shell reloaded, iframe re-created', frame_doc)
+
+            # ?site= picks the tab explicitly, without replacing the pick.
+            self.driver.get(page + '?site=sun_peaks')
+            assert_tab('0', '?site= wins')
+            self.driver.get(page)
+            assert_tab('1', 'the pick outlives a ?site= visit')
+
+            # And back the other way.
+            self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="0"]').click()
+            assert_tab('0', 'tapped back')
+            self.driver.refresh()
+            assert_tab('0', 'refresh after tapping back')
 
     def test_video_stream_custom_element_loads(self):
         """video-stream.js loads from go2rtc and registers the custom element.

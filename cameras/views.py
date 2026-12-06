@@ -479,9 +479,6 @@ def _cached_poster(camera_id):
     return None
 
 
-SITE_COOKIE = 'cameras_site'
-
-
 def _site_slug(name):
     return (name or '').strip().lower().replace(' ', '_').replace('-', '_')
 
@@ -562,9 +559,10 @@ def camera_feed_view(request):
         streams, hero = _with_hero(get_go2rtc_streams(go2rtc_url, Deadline(PAGE_STREAM_WAIT)))
         sites = [{'name': 'Cameras', 'streams': streams, 'hero': hero}]
 
-    # ?site= wins; otherwise the tab picked last (the hub reloads idle pages after updates).
-    active_site = _requested_site(
-        request.GET.get('site') or request.COOKIES.get(SITE_COOKIE), sites)
+    # ?site= picks the tab. Without it the page reopens the tab picked last on
+    # this device from localStorage (camera_feeds.html): the hub's app proxy
+    # forwards only the app's own session/CSRF cookies, so a cookie can't (#128).
+    active_site = _requested_site(request.GET.get('site'), sites)
 
     show_events = policy.can_see_events(request)
     window = policy.event_window(request)
