@@ -1,3 +1,4 @@
+import contextlib
 import json
 import threading
 import unittest
@@ -2064,21 +2065,38 @@ class MultiSiteTabTests(TestCase):
             self.assertEqual(response.context['active_site'], expected, query)
             self.assertIn(f'class="site-tab active" data-site="{expected}"', response.content.decode())
 
+    def test_hub_proxy_model_keeps_only_the_apps_own_cookies(self):
+        """hub_proxy_cookies() (the reload tests' model of the hub's app proxy)
+        lets the session and CSRF cookies through and nothing else (#128)."""
+        from django.conf import settings
+        from django.test import RequestFactory
+
+        header = f'{settings.SESSION_COOKIE_NAME}=s; cameras_site=mercer_island; {settings.CSRF_COOKIE_NAME}=c'
+        with hub_proxy_cookies():
+            request = RequestFactory().get('/cameras/', HTTP_COOKIE=header)
+            self.assertEqual(request.COOKIES, {settings.SESSION_COOKIE_NAME: 's', settings.CSRF_COOKIE_NAME: 'c'})
+        self.assertIn('cameras_site', RequestFactory().get('/cameras/', HTTP_COOKIE=header).COOKIES)
+
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
-    def test_reload_reopens_the_last_picked_tab(self, mock_cameras, mock_register):
-        """The hub reloads idle pages after updates; the tab picked last (cookie) reopens,
-        ?site= still wins, and a stale cookie falls back to the first tab."""
+    def test_tabs_carry_an_unambiguous_site_key(self, mock_cameras, mock_register):
+        """The page remembers the tab by the NVR's uid (#128): not a slug of
+        its name ("Sun Peaks" and "Sun-Peaks" are both allowed), not its id (a
+        slot a re-added NVR gets again). A site without one isn't remembered."""
         mock_cameras.return_value = [
-            {'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
-            {'name': 'Mercer Island', 'host': '192.168.1.26', 'cameras': []},
+            {'id': '1', 'uid': 'a1', 'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
+            {'id': '2', 'uid': 'b2', 'name': 'Sun-Peaks', 'host': '192.168.1.26', 'cameras': []},
+            {'id': '3', 'name': 'No Uid', 'host': '192.168.1.27', 'cameras': []},
         ]
-        for cookie, query, expected in [('mercer_island', '', 1), ('mercer_island', '?site=sun_peaks', 0),
-                                        ('gone', '', 0)]:
-            self.client.cookies['cameras_site'] = cookie
-            response = self.client.get("/cameras/" + query)
-            self.assertEqual(response.context['active_site'], expected, (cookie, query))
-        self.assertIn('data-site-name="Mercer Island"', response.content.decode())
+        response = self.client.get("/cameras/")
+        content = response.content.decode()
+        self.assertEqual(response.context['site_keys'], ['site:a1', 'site:b2', ''])
+        self.assertIn('data-site="0" data-site-name="Sun Peaks" data-site-key="site:a1"', content)
+        self.assertIn('data-site="1" data-site-name="Sun-Peaks" data-site-key="site:b2"', content)
+        self.assertIn('data-site="2" data-site-name="No Uid" data-site-key=""', content)
+        self.assertIn('<script id="cam-site-keys" type="application/json">["site:a1", "site:b2", ""]</script>',
+                      content)
+        self.assertNotIn("document.cookie", content)
 
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
@@ -2148,6 +2166,25 @@ def _go2rtc_available():
             return True
     except Exception:
         return False
+
+
+def hub_proxy_cookies():
+    """Serve the live server's pages with the cookies a real hub lets through.
+
+    On a hub an app is reached only through the hub's app proxy, which forwards
+    the app's own session and CSRF cookies and drops every other one
+    (BlackDiamondHub broker/proxy.py ``app_cookies``). A page that keeps state
+    in its own cookie works against the bare live server and not on a hub
+    (#128), so tests of state that must survive a reload run behind this.
+    """
+    from django.conf import settings
+    from django.core.handlers.wsgi import WSGIRequest
+    from django.http import parse_cookie
+
+    def cookies(request):
+        keep = {settings.SESSION_COOKIE_NAME, settings.CSRF_COOKIE_NAME}
+        return {k: v for k, v in parse_cookie(request.META.get('HTTP_COOKIE', '')).items() if k in keep}
+    return patch.object(WSGIRequest, 'COOKIES', property(cookies))
 
 
 class WebsocketFront:
@@ -2294,10 +2331,16 @@ class _OneAtATime:
     display heartbeat and load reports made overlapping requests common.
     """
 
+    split = None  # see split_page_delivery
+    hub_origin = None  # see hub_proxy_frame_headers
+
     def __init__(self, app):
         self.app = app
 
     def __call__(self, environ, start_response):
+        hub_origin = _OneAtATime.hub_origin
+        if hub_origin:
+            start_response = _framed_by(hub_origin, start_response)
         with _LIVE_DB:
             result = self.app(environ, start_response)
             try:
@@ -2305,7 +2348,56 @@ class _OneAtATime:
             finally:
                 if hasattr(result, "close"):
                     result.close()  # request_finished uses the connection too
+        split = _OneAtATime.split
+        if split and environ.get("PATH_INFO") == split[0]:
+            return _slow_tail(body, *split[1:])
         return [body]
+
+
+def _slow_tail(body, marker, pause):
+    """``body`` up to the first ``<script`` after the last ``marker``, then
+    ``pause`` seconds, then the rest (the server writes each part as it comes)."""
+    cut = body.find(b"<script", body.rfind(marker))
+    if cut < 0:
+        yield body
+        return
+    yield body[:cut]
+    time.sleep(pause)
+    yield body[cut:]
+
+
+@contextlib.contextmanager
+def split_page_delivery(path, marker=b'class="camera-grid site-panel', pause=1.0):
+    """Deliver the page at ``path`` the way a slow proxy can: the site tabs
+    and every panel arrive, then nothing for ``pause`` seconds, then the
+    scripts after the panels and the rest of the page. The browser paints the
+    part it has in the meantime."""
+    _OneAtATime.split = (path, marker, pause)
+    try:
+        yield
+    finally:
+        _OneAtATime.split = None
+
+
+def _framed_by(hub_origin, start_response):
+    def rewritten(status, headers, exc_info=None):
+        headers = [(k, v) for k, v in headers if k.lower() != 'x-frame-options']
+        headers.append(('Content-Security-Policy', f'frame-ancestors {hub_origin}'))
+        return start_response(status, headers, exc_info)
+    return rewritten
+
+
+@contextlib.contextmanager
+def hub_proxy_frame_headers(hub_origin):
+    """The hub's app proxy's framing headers on every response: the app's
+    X-Frame-Options dropped, ``frame-ancestors <hub origin>`` added
+    (BlackDiamondHub broker/proxy.py DROP_RESPONSE and response_headers),
+    so the hub shell on another origin can frame the app."""
+    _OneAtATime.hub_origin = hub_origin
+    try:
+        yield
+    finally:
+        _OneAtATime.hub_origin = None
 
 
 class _OneAtATimeServer(ThreadedWSGIServer):
@@ -2501,7 +2593,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.driver.get(f'{self.live_server_url}/no-such-page/')  # any page on the origin
         self.driver.execute_script(
             "document.cookie = 'cameras_site=second_site; path=/; max-age=3600';"
-            "localStorage.setItem('cameras.onlyStreams', 'x');")
+            "localStorage.setItem('cameras.onlyStreams', 'x');"
+            "localStorage.setItem('cameras.site', 'second_site');")
         self.driver.get('about:blank')
         self.setUp()
         self.assertEqual(self.driver.execute_cdp_cmd('Network.getAllCookies', {})['cookies'], [])
@@ -2540,29 +2633,247 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             )
             self.assertEqual(el.get_attribute('data-fallback-mode'), 'mse')
 
-    def test_reload_keeps_the_picked_site_tab(self):
-        """The hub reloads idle pages after an update; the site tab picked before it stays open."""
-        from selenium.webdriver.common.by import By
+    # --- The site tab picked last on this device (#128) ---
+
+    SHELL_SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups'
+
+    @staticmethod
+    def _site(nvr_id, name, cameras=(), uid=None):
+        return {'id': nvr_id, 'uid': uid or f'uid{nvr_id}', 'name': name, 'host': f'192.168.{nvr_id}.1',
+                'cameras': [{'name': f'{name} cam', 'stream_name': 'test_cam', 'camera_id': ''} for _ in cameras]}
+
+    @contextlib.contextmanager
+    def _serving_sites(self, sites):
+        """The Cameras page for ``sites`` (a list the test may change), as an
+        admin, behind the hub proxy's cookie filter."""
+        with hub_proxy_cookies(), \
+                patch('cameras.policy.is_admin', return_value=True), \
+                patch('cameras.config.protect_sites', side_effect=lambda: [{'name': s['name']} for s in sites]), \
+                patch('cameras.views.get_protect_cameras', side_effect=lambda: [dict(s) for s in sites]), \
+                patch('cameras.views._register_streams_with_go2rtc'):
+            yield
+
+    def _site_shown(self):
+        return self.driver.execute_script(
+            "return document.readyState === 'complete' && "
+            "[document.querySelector('.site-tab.active')?.dataset.site, "
+            "document.querySelector('.site-panel.active')?.dataset.site, "
+            "document.querySelectorAll('.site-tab.active').length, "
+            "document.querySelectorAll('.site-panel.active').length, "
+            "document.documentElement.classList.contains('cam-site-pending')]")
+
+    def _assert_tab(self, expected, why):
+        """Tab and panel ``expected`` are the one shown, and nothing is left hidden."""
+        from selenium.common.exceptions import TimeoutException
         from selenium.webdriver.support.ui import WebDriverWait
 
-        sites = [
-            {'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
-            {'name': 'Mercer Island', 'host': '192.168.1.26', 'cameras': []},
-        ]
-        active = "return document.querySelector('.site-tab.active')?.dataset.site"
-        with patch('cameras.policy.is_admin', return_value=True), \
-                patch('cameras.config.protect_sites', return_value=[{'name': s['name']} for s in sites]), \
-                patch('cameras.views.get_protect_cameras', return_value=sites), \
-                patch('cameras.views._register_streams_with_go2rtc'):
-            self.driver.get(f'{self.live_server_url}/cameras/')
-            self.assertEqual(self.driver.execute_script(active), '0')
-            self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="1"]').click()
-            WebDriverWait(self.driver, 5).until(lambda d: d.execute_script(active) == '1')
-            self.driver.refresh()
-            WebDriverWait(self.driver, 10).until(
-                lambda d: d.execute_script("return document.readyState") == 'complete')
-            self.assertEqual(self.driver.execute_script(active), '1')
+        want = [expected, expected, 1, 1, False]
+        try:
+            WebDriverWait(self.driver, 10).until(lambda d: self._site_shown() == want)
+        except TimeoutException:
+            pass  # the assertion below says what was shown instead
+        self.assertEqual(self._site_shown(), want, why)
 
+    def _tap_tab(self, index):
+        from selenium.webdriver.common.by import By
+        self.driver.find_element(By.CSS_SELECTOR, f'.site-tab[data-site="{index}"]').click()
+        self._assert_tab(str(index), f'tapped tab {index}')
+
+    def _on_new_document(self, source):
+        """Run ``source`` in every new document before its own scripts."""
+        ident = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': source})
+        self.addCleanup(self.driver.execute_cdp_cmd, 'Page.removeScriptToEvaluateOnNewDocument', ident)
+
+    def _in_shell(self, path='/cameras/'):
+        """Open the page as the hub does and switch into it.
+
+        broker/templates/broker/shell.html serves the app in an iframe with
+        these sandbox and allow attributes, on the app's own port
+        (broker/views.py ``_app_src``: ``remote.app_origin(spec.port, ...)``),
+        so the app is a different origin of the same site as the shell, and
+        the app proxy's headers let the shell frame it. Here the shell is the
+        live server's own port and the app the front port; the calling test
+        wraps this in ``hub_proxy_frame_headers(self._shell_origin())``.
+        """
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support import expected_conditions as EC
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self.driver.switch_to.default_content()
+        self.driver.get(f'{self._shell_origin()}/no-such-page/')
+        self.driver.execute_script(
+            "const f = document.createElement('iframe');"
+            "f.id = 'bdh-app-frame'; f.setAttribute('sandbox', arguments[1]);"
+            "f.setAttribute('allow', 'autoplay; fullscreen');"
+            "f.style.width = '1280px'; f.style.height = '800px';"
+            "f.src = arguments[0]; document.body.replaceChildren(f);",
+            self.live_server_url + path, self.SHELL_SANDBOX)
+        WebDriverWait(self.driver, 10).until(EC.frame_to_be_available_and_switch_to_it((By.ID, 'bdh-app-frame')))
+        self.assertNotEqual(self.driver.execute_script("return location.origin"),
+                            self._shell_origin(), 'the app is on its own origin')
+        WebDriverWait(self.driver, 10).until(
+            lambda d: d.execute_script("return !!document.querySelector('.site-tab')"),
+            'the shell frames the Cameras page')
+
+    def _shell_origin(self):
+        return f'http://{self.host}:{self.server_thread.port}'
+
+    def test_picked_site_tab_survives_every_reload_and_refresh(self):
+        """The class of #128: a background reload or refresh must not reset the
+        user's site tab. Served as a real hub serves it (only the app's own
+        cookies get through), the tab picked last stays open across each path
+        that reloads or refreshes the page; an explicit ?site= still wins."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Mercer Island')]
+        try:
+            with self._serving_sites(sites), hub_proxy_frame_headers(self._shell_origin()):
+                self.driver.get(page)
+                self._assert_tab('0', 'a device that never picked a tab opens the first')
+                self._tap_tab(1)
+
+                # In-page refreshes: the events rail and push resync, stream
+                # reconnects, fullscreen exit, the screen waking.
+                self.driver.execute_script(
+                    "document.dispatchEvent(new Event('visibilitychange'));"
+                    "document.dispatchEvent(new Event('fullscreenchange'));"
+                    "window.dispatchEvent(new Event('pageshow'));"
+                    "window.dispatchEvent(new Event('online'));"
+                    "window.dispatchEvent(new Event('focus'));")
+                time.sleep(1)
+                self._assert_tab('1', 'in-page refresh events')
+
+                # The hub's update, sign-in and remote reloads: location.reload().
+                self.driver.execute_script("location.reload()")
+                WebDriverWait(self.driver, 10).until(
+                    lambda d: d.execute_script("return performance.getEntriesByType('navigation')[0]?.type")
+                    == 'reload')
+                self._assert_tab('1', 'location.reload()')
+                self.driver.refresh()
+                self._assert_tab('1', 'browser refresh')
+
+                # A fresh load of the app URL (the app restarting behind the
+                # hub's "starting" page).
+                self.driver.get('about:blank')
+                self.driver.get(page)
+                self._assert_tab('1', 'fresh load')
+
+                # ?site= picks the tab explicitly, without replacing the pick.
+                self.driver.get(page + '?site=sun_peaks')
+                self._assert_tab('0', '?site= wins')
+                self.driver.get(page)
+                self._assert_tab('1', 'the pick outlives a ?site= visit')
+
+                # In the hub's shell: pick inside the iframe, then the shell
+                # reloads and re-creates it, both ways.
+                self._in_shell()
+                self._tap_tab(0)
+                self._in_shell()
+                self._assert_tab('0', 'shell reloaded after picking the first tab in its iframe')
+                self._tap_tab(1)
+                self._in_shell()
+                self._assert_tab('1', 'shell reloaded after picking the second tab in its iframe')
+
+                # The framed app and the app opened on its own share the pick.
+                self._tap_tab(0)
+                self.driver.switch_to.default_content()
+                self.driver.get(page)
+                self._assert_tab('0', 'opened on its own after picking in the shell')
+        finally:
+            self.driver.switch_to.default_content()
+
+    def test_picked_site_tab_paints_and_streams_first(self):
+        """The restored tab is the first one painted and the first whose
+        players start: the default (home) site is never shown or started,
+        even while a slow response has delivered the tabs but not the rest."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks', cameras=[1]), self._site('2', 'Mercer Island', cameras=[1])]
+        with self._serving_sites(sites):
+            self.driver.get(page)
+            self._tap_tab(1)
+            self.driver.get('about:blank')
+            # Every frame's pre-paint state, and each player as it starts.
+            self._on_new_document("""
+                window.__painted = []; window.__started = [];
+                const visible = el => el && getComputedStyle(el).visibility === 'visible'
+                    && getComputedStyle(el).display !== 'none';
+                (function sample() {
+                    const tab = document.querySelector('.site-tab.active');
+                    const panel = document.querySelector('.site-panel.active');
+                    if (visible(document.querySelector('.sitebar')) && tab) __painted.push('tab' + tab.dataset.site);
+                    if (visible(panel)) __painted.push('panel' + panel.dataset.site);
+                    requestAnimationFrame(sample);
+                })();
+                new MutationObserver(records => records.forEach(r => {
+                    if (r.target.dataset.active) __started.push(r.target.dataset.site);
+                })).observe(document, {subtree: true, attributes: true, attributeFilter: ['data-active']});
+            """)
+            with split_page_delivery('/cameras/'):
+                self.driver.get(page)
+                WebDriverWait(self.driver, 20).until(
+                    lambda d: d.execute_script("return window.__started.length > 0"), 'no player started')
+            self._assert_tab('1', 'restored')
+            painted = set(self.driver.execute_script("return window.__painted"))
+            self.assertEqual(painted, {'tab1', 'panel1'}, 'only the restored tab was ever paintable')
+            self.assertEqual(self.driver.execute_script("return window.__started")[0], '1')
+            self.assertNotIn('0', self.driver.execute_script("return window.__started"),
+                             "the default site's players never started")
+
+    def test_blocked_storage_opens_the_default_tab_without_errors(self):
+        """Storage that throws (blocked, disabled) leaves the server's tab,
+        tabs still switch, and no script error escapes."""
+        page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Mercer Island')]
+        self._on_new_document("""
+            window.__errors = []; window.__blocked = 0;
+            addEventListener('error', e => __errors.push(String(e.message)));
+            addEventListener('unhandledrejection', e => __errors.push(String(e.reason)));
+            Object.defineProperty(window, 'localStorage', {configurable: true, get() {
+                window.__blocked++; throw new DOMException('c128 storage blocked', 'SecurityError');
+            }});
+        """)
+        with self._serving_sites(sites):
+            self.driver.get(page)
+            self._assert_tab('0', 'default tab')
+            self._tap_tab(1)
+            self.driver.refresh()
+            self._assert_tab('0', 'nothing could be stored: the default tab')
+            self._tap_tab(1)
+            self.assertGreater(self.driver.execute_script("return window.__blocked"), 0, 'storage was blocked')
+            errors = self.driver.execute_script("return window.__errors")
+            self.assertEqual([e for e in errors if 'storage blocked' in e], [], errors)
+
+    def test_stored_site_is_matched_exactly_and_ignored_when_gone(self):
+        """Names that slug alike ("Sun Peaks", "Sun-Peaks") reopen the right
+        tab; a stored site that is unknown, was removed, or was removed and
+        another added in its slot (same NVR id, new uid) opens the default."""
+        page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Sun-Peaks')]
+        with self._serving_sites(sites):
+            self.driver.get(page)
+            self._tap_tab(1)
+            self.driver.refresh()
+            self._assert_tab('1', 'Sun-Peaks, not the first site with its slug')
+
+            self.driver.execute_script("localStorage.setItem('cameras.site', 'site:gone')")
+            self.driver.refresh()
+            self._assert_tab('0', 'an unknown stored site')
+
+            self._tap_tab(1)
+            sites[1:] = [self._site('2', 'Lodge', uid='uid2-readded')]  # removed, another added in slot 2
+            self.driver.refresh()
+            self._assert_tab('0', 'the stored site was removed and its slot reused')
+
+            self._tap_tab(1)
+            sites[1:] = [self._site('3', 'Mercer Island')]  # removed
+            self.driver.refresh()
+            self._assert_tab('0', 'the stored site was removed')
+            self._tap_tab(1)
+            self.driver.refresh()
+            self._assert_tab('1', 'the new pick replaces the stale one')
     def test_video_stream_custom_element_loads(self):
         """video-stream.js loads from go2rtc and registers the custom element.
 
@@ -5436,8 +5747,10 @@ class BrokerTests(TestCase):
         config.forget_sites()
         self.addCleanup(config.forget_sites)
         with patch.object(config, "protect_sites", _real_protect_sites):
-            self.assertEqual(config.protect_sites(), [
-                {"id": "2", "host": "10.0.0.2", "api_key": "k", "name": "Shop",
+            sites = config.protect_sites()
+            uids = [n["uid"] for n in self.broker.state[("cameras", "nvrs")]]
+            self.assertEqual(sites, [
+                {"id": "2", "uid": uids[0], "host": "10.0.0.2", "api_key": "k", "name": "Shop",
                  "username": "viewer", "password": "pw",
                  "access_host": "", "access_token": "", "access_pin": "", "door_map": {}}])
             self.assertEqual([n["id"] for n in config.nvrs()], ["2", "3"])
@@ -5495,6 +5808,88 @@ class BrokerTests(TestCase):
         self.assertEqual(resp.json()["nvrs"], [])
         self.assertNotIn(("cameras", "protect_api_key_1"), self.broker.secrets)
         self.assertEqual(self._post("remove", {"id": "1"}).status_code, 404)
+
+    def test_saved_nvrs_get_a_uid_once(self):
+        """NVRs saved before the uid get one on the first read, stored, and
+        the same one ever after."""
+        from . import config
+        self.broker.state[("cameras", "nvrs")] = [
+            {"id": "1", "host": "10.0.0.1", "name": "Home", "username": ""},
+            {"id": "2", "host": "10.0.0.2", "name": "Cabin", "username": "", "uid": "kept"}]
+        first = [n["uid"] for n in config.nvrs()]
+        self.assertRegex(first[0], r"^[0-9a-f]{16}$")
+        self.assertEqual(first[1], "kept")
+        self.assertEqual([n["uid"] for n in self.broker.state[("cameras", "nvrs")]], first)
+        writes = len(self.broker.ops("state.set"))
+        self.assertEqual([n["uid"] for n in config.nvrs()], first)
+        self.assertEqual(len(self.broker.ops("state.set")), writes, "filled once, not on every read")
+
+    def test_a_failed_uid_backfill_still_serves_the_sites(self):
+        """Fault injection (#128 review): the uid is optional, so when storing
+        it fails the read still returns the sites, as read (no uid, so the
+        tab isn't remembered), warns once, and a later read stores it.
+        An explicit settings save still reports the failure."""
+        from . import config, state
+        legacy = [{"id": "1", "host": "10.0.0.1", "name": "Home", "username": ""},
+                  {"id": "2", "host": "10.0.0.2", "name": "Cabin", "username": "", "uid": "kept"}]
+        self.broker.state[("cameras", "nvrs")] = [dict(n) for n in legacy]
+        self.broker.secrets.update({("cameras", "protect_api_key_1"): "k1",
+                                    ("cameras", "protect_api_key_2"): "k2"})
+        self.addCleanup(config.forget_sites)
+        config._uid_warned = False
+        self.addCleanup(setattr, config, "_uid_warned", False)
+        real_set = state.set
+        with patch.object(state, "set", side_effect=RuntimeError("broker said no")), \
+                patch.object(config, "protect_sites", _real_protect_sites), \
+                self.assertLogs("cameras.config", "WARNING") as logs:
+            for _ in range(3):
+                self.assertEqual([(n["id"], n.get("uid")) for n in config.nvrs()],
+                                 [("1", None), ("2", "kept")])
+                config.forget_sites()
+                self.assertEqual([(s["id"], s["uid"]) for s in config.protect_sites()],
+                                 [("1", ""), ("2", "kept")])
+            with self.assertRaises(RuntimeError):
+                config.save_nvrs(legacy)
+        self.assertEqual(len(logs.records), 1, "warned once, not on every read")
+        self.assertNotIn("broker said no", logs.output[0])
+        self.assertEqual(self.broker.state[("cameras", "nvrs")], legacy, "nothing stored")
+
+        self.assertIs(state.set, real_set)
+        uids = [n["uid"] for n in config.nvrs()]
+        self.assertRegex(uids[0], r"^[0-9a-f]{16}$")
+        self.assertEqual(uids[1], "kept")
+        self.assertEqual([n["uid"] for n in self.broker.state[("cameras", "nvrs")]], uids,
+                         "the later read stored it")
+        self.assertEqual([n["uid"] for n in config.nvrs()], uids)
+
+    def test_a_re_added_nvr_is_a_new_site_on_the_cameras_page(self):
+        """The class of the #128 review's slot bug: an NVR removed and another
+        added gets the same id (the slot), but never the same uid, so the
+        Cameras page's remembered tab can't follow the slot to it. Editing
+        an NVR keeps its uid."""
+        from . import config
+        self._nvr_admin()
+
+        def page_keys():
+            with patch("cameras.views.get_protect_cameras",
+                       side_effect=lambda: [{**s, "cameras": []} for s in config.protect_sites()]), \
+                    patch("cameras.views._register_streams_with_go2rtc"):
+                return self.client.get("/cameras/").context["site_keys"]
+
+        self._post("save", {"name": "Home", "host": "10.0.0.1", "api_key": "k1"})
+        self._post("save", {"name": "Cabin", "host": "10.0.0.2", "api_key": "k2"})
+        home, cabin = page_keys()
+        self.assertRegex(cabin, r"^site:[0-9a-f]{16}$")
+
+        self._post("save", {"id": "2", "name": "The Cabin", "host": "10.0.0.3"})
+        self.assertEqual(page_keys(), [home, cabin], "an edit (name, host) keeps the key")
+
+        self._post("remove", {"id": "2"})
+        self._post("save", {"name": "Lodge", "host": "10.0.0.4", "api_key": "k3"})
+        self.assertEqual([n["id"] for n in config.nvrs()], ["1", "2"], "the slot is reused")
+        keys = page_keys()
+        self.assertEqual(keys[0], home)
+        self.assertNotIn(keys[1], (home, cabin, ""))
 
     def test_nvr_save_rejects(self):
         self._nvr_admin()

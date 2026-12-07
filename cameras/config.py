@@ -1,9 +1,13 @@
 """Camera app settings: the go2rtc server and the UniFi Protect sites."""
+import logging
 import os
+import secrets as secrets_module
 import threading
 import time
 
 from bdh_sdk.settings import app_setting, as_bool
+
+log = logging.getLogger(__name__)
 
 
 def go2rtc_url():
@@ -48,26 +52,74 @@ def clean_door_map(raw):
     return out
 
 
+_uid_lock = threading.Lock()
+_uid_warned = False  # the failed-backfill warning is logged once until a write succeeds
+
+
+def new_uid():
+    return secrets_module.token_hex(8)
+
+
+def _has_uid(n):
+    return isinstance(n.get("uid"), str) and bool(n["uid"])
+
+
 def nvrs():
     """The UniFi Protect consoles (NVRs) set up on the NVRs settings page.
 
-    A list of ``{id, name, host, username}`` plus the optional door unlock
-    settings ``access_host``, ``access_pin`` and ``door_map``; the API key,
-    password and Access token are secrets.
+    A list of ``{id, uid, name, host, username}`` plus the optional door
+    unlock settings ``access_host``, ``access_pin`` and ``door_map``; the API
+    key, password and Access token are secrets.
+
+    ``id`` is a slot (removing an NVR frees it for the next one added);
+    ``uid`` is random, given once and never reused, for what must not follow
+    a slot to another NVR (the Cameras page's remembered tab, #128). NVRs
+    saved before it get theirs on the first read.
     """
     from . import state
 
     raw = state.get(NVRS_KEY) or []
+    if isinstance(raw, list) and not all(_has_uid(n) for n in raw if isinstance(n, dict)):
+        raw = _backfill_uids(state, raw)
     return [n for n in raw if isinstance(n, dict) and n.get("id") and n.get("host")]
 
 
+def _backfill_uids(state, raw):
+    """Give uid-less NVRs a uid and store it; best effort.
+
+    The uid only lets the Cameras page remember a tab, so a failed write must
+    not break the read: serve the rows as read (no uid, so no remembered tab),
+    warn once, and try again on a later read. Unstored uids are never served;
+    they would change on every read.
+    """
+    global _uid_warned
+    with _uid_lock:
+        try:
+            fresh = state.get(NVRS_KEY) or []  # again, under the lock: one fill
+            if not isinstance(fresh, list) or all(_has_uid(n) for n in fresh if isinstance(n, dict)):
+                return fresh if isinstance(fresh, list) else raw
+            filled = [{**n, "uid": new_uid()} if isinstance(n, dict) and not _has_uid(n) else n
+                      for n in fresh]
+            state.set(NVRS_KEY, filled)
+        except Exception as exc:  # noqa: BLE001 - any broker/store failure
+            if not _uid_warned:
+                _uid_warned = True
+                log.warning("cameras: could not store NVR uids (%s); will retry", type(exc).__name__)
+            return raw
+        _uid_warned = False
+        return filled
+
+
 def save_nvrs(items):
-    """Store the NVR list (secrets are set separately) and drop the cached sites."""
+    """Store the NVR list (secrets are set separately) and drop the cached sites.
+
+    Each keeps its ``uid``; one without (a new NVR) gets a new one."""
     from . import state
 
     rows = []
     for n in items:
-        row = {"id": n["id"], "name": n["name"], "host": n["host"], "username": n.get("username", "")}
+        row = {"id": n["id"], "uid": n["uid"] if _has_uid(n) else new_uid(),
+               "name": n["name"], "host": n["host"], "username": n.get("username", "")}
         if n.get("access_host"):
             row["access_host"] = n["access_host"]
             row["access_pin"] = n.get("access_pin", "")
@@ -109,6 +161,7 @@ def protect_sites():
             continue
         sites.append({
             "id": n["id"],
+            "uid": n.get("uid", ""),
             "host": n["host"],
             "api_key": api_key,
             "name": n.get("name") or n["host"],
