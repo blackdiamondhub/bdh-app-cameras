@@ -17,6 +17,3 @@ jobs:
       smoke_env: |
         BDH_GO2RTC_URL=http://127.0.0.1:1984
       smoke_settle: 20
-      # Hub main needs SDK 0.65 (bdh_sdk.plugins.TEXT) and v0 is still 0.64
-      # (BlackDiamondHub#549); drop once 0.65.0 final moves v0.
-      sdk_ref: v0.65.0b3
