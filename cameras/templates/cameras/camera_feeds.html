@@ -58,6 +58,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 
     .site-panel { display: none; }
     .site-panel.active { display: grid; }
+    /* Until the tab picked last on this device is shown (#128): never paint the server's default. */
+    .cam-site-pending .sitebar, .cam-site-pending .site-panel { visibility: hidden; }
 
     .camera-grid {
         --cols: 3;
@@ -564,10 +566,29 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 </style>
 
 {% if sites|length > 1 %}
+{{ site_keys|json_script:"cam-site-keys" }}
+<script>
+    // The site tab picked last on this device (#128), by NVR id, kept in the
+    // app origin's localStorage. Not a cookie: the hub's app proxy forwards
+    // only the app's own session/CSRF cookies. ?site= in the URL still wins.
+    // Decided before the tabs parse; if it isn't the server's tab, the tabs
+    // and grid stay hidden until the script after the panels shows it.
+    const SITE_KEY = 'cameras.site';
+    const restoreSite = (() => {
+        try {
+            if (new URLSearchParams(location.search).has('site')) return -1;
+            const keys = JSON.parse(document.getElementById('cam-site-keys').textContent);
+            const i = keys.indexOf(localStorage.getItem(SITE_KEY));
+            if (i < 0 || i === {{ active_site }}) return -1;
+            document.documentElement.classList.add('cam-site-pending');
+            return i;
+        } catch (e) { return -1; }
+    })();
+</script>
 <div class="sitebar">
     <div class="site-tabs" role="group" aria-label="Location">
         {% for site in sites %}
-        <button type="button" class="site-tab{% if forloop.counter0 == active_site %} active{% endif %}" data-site="{{ forloop.counter0 }}" data-site-name="{{ site.name }}" aria-pressed="{% if forloop.counter0 == active_site %}true{% else %}false{% endif %}"><i class="fas fa-location-dot"></i>{{ site.name }}</button>
+        <button type="button" class="site-tab{% if forloop.counter0 == active_site %} active{% endif %}" data-site="{{ forloop.counter0 }}" data-site-name="{{ site.name }}" data-site-key="{{ site.key }}" aria-pressed="{% if forloop.counter0 == active_site %}true{% else %}false{% endif %}"><i class="fas fa-location-dot"></i>{{ site.name }}</button>
         {% endfor %}
     </div>
 </div>
@@ -657,31 +678,25 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 </div>
 {% endfor %}
 
+{% if sites|length > 1 %}
 <script>
-    // The site tab picked last on this device, kept in the app origin's
-    // localStorage. Not a cookie: the hub's app proxy forwards only the app's
-    // own session/CSRF cookies, so the server never saw one, and every hub
-    // reload (after an update, a sign-in, the app restarting) reopened the
-    // first tab (#128). ?site= in the URL still wins. Runs before the streams
-    // start and the events rail renders, so they see the restored tab.
-    const SITE_KEY = 'cameras.site';
-    const siteSlug = name => (name || '').trim().toLowerCase().replace(/[ -]/g, '_');
-    (() => {
-        if (new URLSearchParams(location.search).has('site')) return;
-        let want = null;
-        try { want = localStorage.getItem(SITE_KEY); } catch (e) { return; }
-        if (!want) return;
-        const tabs = [...document.querySelectorAll('.site-tab')];
-        const tab = tabs.find(t => siteSlug(t.dataset.siteName) === want);
-        const panel = tab && document.querySelector(`.site-panel[data-site="${tab.dataset.site}"]`);
-        if (!panel || tab.classList.contains('active')) return;
-        tabs.forEach(t => {
-            t.classList.toggle('active', t === tab);
-            t.setAttribute('aria-pressed', t === tab ? 'true' : 'false');
-        });
-        document.querySelectorAll('.site-panel').forEach(p => p.classList.toggle('active', p === panel));
-    })();
+    // Show the tab chosen before the tabs parsed (restoreSite, above), before
+    // the streams start and the events rail renders.
+    if (restoreSite >= 0) {
+        try {
+            document.querySelectorAll('.site-tab').forEach(t => {
+                const on = t.dataset.site === String(restoreSite);
+                t.classList.toggle('active', on);
+                t.setAttribute('aria-pressed', on ? 'true' : 'false');
+            });
+            document.querySelectorAll('.site-panel').forEach(p =>
+                p.classList.toggle('active', p.dataset.site === String(restoreSite)));
+        } finally {
+            document.documentElement.classList.remove('cam-site-pending');
+        }
+    }
 </script>
+{% endif %}
 
 {% if show_events %}
 <aside class="ev-rail" aria-label="Camera events">
@@ -1539,8 +1554,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             const siteIdx = tab.dataset.site;
 
             // Remember the tab on this device, so any reload reopens it (#128).
-            const slug = siteSlug(tab.dataset.siteName);
-            if (slug) { try { localStorage.setItem(SITE_KEY, slug); } catch (e) {} }
+            try { localStorage.setItem(SITE_KEY, tab.dataset.siteKey); } catch (e) {}
 
             // Stop streams on the currently active panel
             const oldPanel = document.querySelector('.site-panel.active');

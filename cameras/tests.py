@@ -1,3 +1,4 @@
+import contextlib
 import json
 import threading
 import unittest
@@ -2078,17 +2079,21 @@ class MultiSiteTabTests(TestCase):
 
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
-    def test_tabs_carry_the_site_names_the_page_restores_by(self, mock_cameras, mock_register):
-        """The page reopens the tab picked last by its site name (localStorage),
-        so each tab carries its name; the server picks only from ?site=."""
+    def test_tabs_carry_an_unambiguous_site_key(self, mock_cameras, mock_register):
+        """The page remembers the tab by the NVR's id (#128), not a slug of its
+        name: "Sun Peaks" and "Sun-Peaks" (both allowed) get different keys."""
         mock_cameras.return_value = [
-            {'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
-            {'name': 'Mercer Island', 'host': '192.168.1.26', 'cameras': []},
+            {'id': '1', 'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
+            {'id': '2', 'name': 'Sun-Peaks', 'host': '192.168.1.26', 'cameras': []},
+            {'name': 'No Id', 'host': '192.168.1.27', 'cameras': []},
         ]
-        content = self.client.get("/cameras/").content.decode()
-        self.assertIn('data-site="0" data-site-name="Sun Peaks"', content)
-        self.assertIn('data-site="1" data-site-name="Mercer Island"', content)
-        self.assertIn("localStorage.getItem(SITE_KEY)", content)
+        response = self.client.get("/cameras/")
+        content = response.content.decode()
+        self.assertEqual(response.context['site_keys'], ['nvr:1', 'nvr:2', 'name:No Id'])
+        self.assertIn('data-site="0" data-site-name="Sun Peaks" data-site-key="nvr:1"', content)
+        self.assertIn('data-site="1" data-site-name="Sun-Peaks" data-site-key="nvr:2"', content)
+        self.assertIn('<script id="cam-site-keys" type="application/json">["nvr:1", "nvr:2", "name:No Id"]</script>',
+                      content)
         self.assertNotIn("document.cookie", content)
 
     @patch("cameras.views._register_streams_with_go2rtc")
@@ -2324,6 +2329,8 @@ class _OneAtATime:
     display heartbeat and load reports made overlapping requests common.
     """
 
+    split = None  # see split_page_delivery
+
     def __init__(self, app):
         self.app = app
 
@@ -2335,7 +2342,35 @@ class _OneAtATime:
             finally:
                 if hasattr(result, "close"):
                     result.close()  # request_finished uses the connection too
+        split = _OneAtATime.split
+        if split and environ.get("PATH_INFO") == split[0]:
+            return _slow_tail(body, *split[1:])
         return [body]
+
+
+def _slow_tail(body, marker, pause):
+    """``body`` up to the first ``<script`` after the last ``marker``, then
+    ``pause`` seconds, then the rest (the server writes each part as it comes)."""
+    cut = body.find(b"<script", body.rfind(marker))
+    if cut < 0:
+        yield body
+        return
+    yield body[:cut]
+    time.sleep(pause)
+    yield body[cut:]
+
+
+@contextlib.contextmanager
+def split_page_delivery(path, marker=b'class="camera-grid site-panel', pause=1.0):
+    """Deliver the page at ``path`` the way a slow proxy can: the site tabs
+    and every panel arrive, then nothing for ``pause`` seconds, then the
+    scripts after the panels and the rest of the page. The browser paints the
+    part it has in the meantime."""
+    _OneAtATime.split = (path, marker, pause)
+    try:
+        yield
+    finally:
+        _OneAtATime.split = None
 
 
 class _OneAtATimeServer(ThreadedWSGIServer):
@@ -2571,100 +2606,227 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             )
             self.assertEqual(el.get_attribute('data-fallback-mode'), 'mse')
 
+    # --- The site tab picked last on this device (#128) ---
+
+    SHELL_SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups'
+
+    @staticmethod
+    def _site(nvr_id, name, cameras=()):
+        return {'id': nvr_id, 'name': name, 'host': f'192.168.{nvr_id}.1',
+                'cameras': [{'name': f'{name} cam', 'stream_name': 'test_cam', 'camera_id': ''} for _ in cameras]}
+
+    @contextlib.contextmanager
+    def _serving_sites(self, sites):
+        """The Cameras page for ``sites`` (a list the test may change), as an
+        admin, behind the hub proxy's cookie filter."""
+        with hub_proxy_cookies(), \
+                patch('cameras.policy.is_admin', return_value=True), \
+                patch('cameras.config.protect_sites', side_effect=lambda: [{'name': s['name']} for s in sites]), \
+                patch('cameras.views.get_protect_cameras', side_effect=lambda: [dict(s) for s in sites]), \
+                patch('cameras.views._register_streams_with_go2rtc'):
+            yield
+
+    def _shown(self):
+        return self.driver.execute_script(
+            "return document.readyState === 'complete' && "
+            "[document.querySelector('.site-tab.active')?.dataset.site, "
+            "document.querySelector('.site-panel.active')?.dataset.site, "
+            "document.querySelectorAll('.site-tab.active').length, "
+            "document.querySelectorAll('.site-panel.active').length, "
+            "document.documentElement.classList.contains('cam-site-pending')]")
+
+    def _assert_tab(self, expected, why):
+        """Tab and panel ``expected`` are the one shown, and nothing is left hidden."""
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        want = [expected, expected, 1, 1, False]
+        try:
+            WebDriverWait(self.driver, 10).until(lambda d: self._shown() == want)
+        except TimeoutException:
+            pass  # the assertion below says what was shown instead
+        self.assertEqual(self._shown(), want, why)
+
+    def _tap_tab(self, index):
+        from selenium.webdriver.common.by import By
+        self.driver.find_element(By.CSS_SELECTOR, f'.site-tab[data-site="{index}"]').click()
+        self._assert_tab(str(index), f'tapped tab {index}')
+
+    def _on_new_document(self, source):
+        """Run ``source`` in every new document before its own scripts."""
+        ident = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': source})
+        self.addCleanup(self.driver.execute_cdp_cmd, 'Page.removeScriptToEvaluateOnNewDocument', ident)
+
+    def _in_shell(self, path='/cameras/'):
+        """Open the page as the hub does and switch into it.
+
+        broker/templates/broker/shell.html serves the app in an iframe with
+        these sandbox flags, on the app's own port (broker/views.py
+        ``_app_src``: ``remote.app_origin(spec.port, ...)``), so the app is a
+        different origin of the same site as the shell. Here the shell is the
+        live server's own port and the app the front port.
+        """
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support import expected_conditions as EC
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self.driver.switch_to.default_content()
+        self.driver.get(f'http://{self.host}:{self.server_thread.port}/no-such-page/')
+        self.driver.execute_script(
+            "const f = document.createElement('iframe');"
+            "f.id = 'bdh-app-frame'; f.setAttribute('sandbox', arguments[1]);"
+            "f.setAttribute('allow', 'autoplay; fullscreen');"
+            "f.style.width = '1280px'; f.style.height = '800px';"
+            "f.src = arguments[0]; document.body.replaceChildren(f);",
+            self.live_server_url + path, self.SHELL_SANDBOX)
+        WebDriverWait(self.driver, 10).until(EC.frame_to_be_available_and_switch_to_it((By.ID, 'bdh-app-frame')))
+        self.assertNotEqual(self.driver.execute_script("return location.origin"),
+                            f'http://{self.host}:{self.server_thread.port}', 'the app is on its own origin')
+
     def test_picked_site_tab_survives_every_reload_and_refresh(self):
         """The class of #128: a background reload or refresh must not reset the
         user's site tab. Served as a real hub serves it (only the app's own
         cookies get through), the tab picked last stays open across each path
         that reloads or refreshes the page; an explicit ?site= still wins."""
-        from selenium.common.exceptions import TimeoutException
-        from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
 
-        sites = [
-            {'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
-            {'name': 'Mercer Island', 'host': '192.168.1.26', 'cameras': []},
-        ]
         page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Mercer Island')]
+        try:
+            with self._serving_sites(sites):
+                self.driver.get(page)
+                self._assert_tab('0', 'a device that never picked a tab opens the first')
+                self._tap_tab(1)
 
-        def shown(doc='document'):
-            js = (f"const d = {doc}; return d && d.readyState === 'complete' && "
-                  "[d.querySelector('.site-tab.active')?.dataset.site, "
-                  "d.querySelector('.site-panel.active')?.dataset.site, "
-                  "d.querySelectorAll('.site-tab.active').length, "
-                  "d.querySelectorAll('.site-panel.active').length]")
-            return self.driver.execute_script(js)
+                # In-page refreshes: the events rail and push resync, stream
+                # reconnects, fullscreen exit, the screen waking.
+                self.driver.execute_script(
+                    "document.dispatchEvent(new Event('visibilitychange'));"
+                    "document.dispatchEvent(new Event('fullscreenchange'));"
+                    "window.dispatchEvent(new Event('pageshow'));"
+                    "window.dispatchEvent(new Event('online'));"
+                    "window.dispatchEvent(new Event('focus'));")
+                time.sleep(1)
+                self._assert_tab('1', 'in-page refresh events')
 
-        def assert_tab(expected, why, doc='document'):
-            want = [expected, expected, 1, 1]
-            try:
-                WebDriverWait(self.driver, 10).until(lambda d: shown(doc) == want)
-            except TimeoutException:
-                pass  # the assertion below says what was shown instead
-            self.assertEqual(shown(doc), want, why)
+                # The hub's update, sign-in and remote reloads: location.reload().
+                self.driver.execute_script("location.reload()")
+                WebDriverWait(self.driver, 10).until(
+                    lambda d: d.execute_script("return performance.getEntriesByType('navigation')[0]?.type")
+                    == 'reload')
+                self._assert_tab('1', 'location.reload()')
+                self.driver.refresh()
+                self._assert_tab('1', 'browser refresh')
 
-        def framed():
-            # The hub's app shell (broker/templates/broker/shell.html): a host
-            # page that loads the app in an iframe, re-created on every load.
-            self.driver.get(f'{self.live_server_url}/no-such-page/')
-            self.driver.execute_script(
-                "const f = document.createElement('iframe');"
-                "f.src = arguments[0]; document.body.replaceChildren(f);", page)
+                # A fresh load of the app URL (the app restarting behind the
+                # hub's "starting" page).
+                self.driver.get('about:blank')
+                self.driver.get(page)
+                self._assert_tab('1', 'fresh load')
 
-        with hub_proxy_cookies(), \
-                patch('cameras.policy.is_admin', return_value=True), \
-                patch('cameras.config.protect_sites', return_value=[{'name': s['name']} for s in sites]), \
-                patch('cameras.views.get_protect_cameras', return_value=sites), \
-                patch('cameras.views._register_streams_with_go2rtc'):
+                # ?site= picks the tab explicitly, without replacing the pick.
+                self.driver.get(page + '?site=sun_peaks')
+                self._assert_tab('0', '?site= wins')
+                self.driver.get(page)
+                self._assert_tab('1', 'the pick outlives a ?site= visit')
+
+                # In the hub's shell: pick inside the iframe, then the shell
+                # reloads and re-creates it, both ways.
+                self._in_shell()
+                self._tap_tab(0)
+                self._in_shell()
+                self._assert_tab('0', 'shell reloaded after picking the first tab in its iframe')
+                self._tap_tab(1)
+                self._in_shell()
+                self._assert_tab('1', 'shell reloaded after picking the second tab in its iframe')
+        finally:
+            self.driver.switch_to.default_content()
+
+    def test_picked_site_tab_paints_and_streams_first(self):
+        """The restored tab is the first one painted and the first whose
+        players start: the default (home) site is never shown or started,
+        even while a slow response has delivered the tabs but not the rest."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks', cameras=[1]), self._site('2', 'Mercer Island', cameras=[1])]
+        with self._serving_sites(sites):
             self.driver.get(page)
-            assert_tab('0', 'a device that never picked a tab opens the first')
-            self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="1"]').click()
-            assert_tab('1', 'tapped')
-
-            # In-page refreshes: the events rail and push resync, stream
-            # reconnects, fullscreen exit, the screen waking.
-            self.driver.execute_script(
-                "document.dispatchEvent(new Event('visibilitychange'));"
-                "document.dispatchEvent(new Event('fullscreenchange'));"
-                "window.dispatchEvent(new Event('pageshow'));"
-                "window.dispatchEvent(new Event('online'));"
-                "window.dispatchEvent(new Event('focus'));")
-            time.sleep(1)
-            assert_tab('1', 'in-page refresh events')
-
-            # The hub's update, sign-in and remote reloads: location.reload().
-            self.driver.execute_script("location.reload()")
-            WebDriverWait(self.driver, 10).until(
-                lambda d: d.execute_script("return performance.getEntriesByType('navigation')[0]?.type")
-                == 'reload')
-            assert_tab('1', 'location.reload()')
-            self.driver.refresh()
-            assert_tab('1', 'browser refresh')
-
-            # A fresh load of the app URL (the shell's iframe, the app
-            # restarting behind the hub's "starting" page, the kiosk).
+            self._tap_tab(1)
             self.driver.get('about:blank')
+            # Every frame's pre-paint state, and each player as it starts.
+            self._on_new_document("""
+                window.__painted = []; window.__started = [];
+                const visible = el => el && getComputedStyle(el).visibility === 'visible'
+                    && getComputedStyle(el).display !== 'none';
+                (function sample() {
+                    const tab = document.querySelector('.site-tab.active');
+                    const panel = document.querySelector('.site-panel.active');
+                    if (visible(document.querySelector('.sitebar')) && tab) __painted.push('tab' + tab.dataset.site);
+                    if (visible(panel)) __painted.push('panel' + panel.dataset.site);
+                    requestAnimationFrame(sample);
+                })();
+                new MutationObserver(records => records.forEach(r => {
+                    if (r.target.dataset.active) __started.push(r.target.dataset.site);
+                })).observe(document, {subtree: true, attributes: true, attributeFilter: ['data-active']});
+            """)
+            with split_page_delivery('/cameras/'):
+                self.driver.get(page)
+                WebDriverWait(self.driver, 20).until(
+                    lambda d: d.execute_script("return window.__started.length > 0"), 'no player started')
+            self._assert_tab('1', 'restored')
+            painted = set(self.driver.execute_script("return window.__painted"))
+            self.assertEqual(painted, {'tab1', 'panel1'}, 'only the restored tab was ever paintable')
+            self.assertEqual(self.driver.execute_script("return window.__started")[0], '1')
+            self.assertNotIn('0', self.driver.execute_script("return window.__started"),
+                             "the default site's players never started")
+
+    def test_blocked_storage_opens_the_default_tab_without_errors(self):
+        """Storage that throws (blocked, disabled) leaves the server's tab,
+        tabs still switch, and no script error escapes."""
+        page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Mercer Island')]
+        self._on_new_document("""
+            window.__errors = []; window.__blocked = 0;
+            addEventListener('error', e => __errors.push(String(e.message)));
+            addEventListener('unhandledrejection', e => __errors.push(String(e.reason)));
+            Object.defineProperty(window, 'localStorage', {configurable: true, get() {
+                window.__blocked++; throw new DOMException('c128 storage blocked', 'SecurityError');
+            }});
+        """)
+        with self._serving_sites(sites):
             self.driver.get(page)
-            assert_tab('1', 'fresh load')
-
-            # The shell re-creating its iframe after its own reload.
-            framed()
-            frame_doc = "document.querySelector('iframe')?.contentDocument"
-            assert_tab('1', 'in the shell iframe', frame_doc)
-            framed()
-            assert_tab('1', 'shell reloaded, iframe re-created', frame_doc)
-
-            # ?site= picks the tab explicitly, without replacing the pick.
-            self.driver.get(page + '?site=sun_peaks')
-            assert_tab('0', '?site= wins')
-            self.driver.get(page)
-            assert_tab('1', 'the pick outlives a ?site= visit')
-
-            # And back the other way.
-            self.driver.find_element(By.CSS_SELECTOR, '.site-tab[data-site="0"]').click()
-            assert_tab('0', 'tapped back')
+            self._assert_tab('0', 'default tab')
+            self._tap_tab(1)
             self.driver.refresh()
-            assert_tab('0', 'refresh after tapping back')
+            self._assert_tab('0', 'nothing could be stored: the default tab')
+            self._tap_tab(1)
+            self.assertGreater(self.driver.execute_script("return window.__blocked"), 0, 'storage was blocked')
+            errors = self.driver.execute_script("return window.__errors")
+            self.assertEqual([e for e in errors if 'storage blocked' in e], [], errors)
 
+    def test_stored_site_is_matched_exactly_and_ignored_when_gone(self):
+        """Names that slug alike ("Sun Peaks", "Sun-Peaks") reopen the right
+        tab; a stored site that is unknown or was removed opens the default."""
+        page = f'{self.live_server_url}/cameras/'
+        sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Sun-Peaks')]
+        with self._serving_sites(sites):
+            self.driver.get(page)
+            self._tap_tab(1)
+            self.driver.refresh()
+            self._assert_tab('1', 'Sun-Peaks, not the first site with its slug')
+
+            self.driver.execute_script("localStorage.setItem('cameras.site', 'nvr:9')")
+            self.driver.refresh()
+            self._assert_tab('0', 'an unknown stored site')
+
+            self._tap_tab(1)
+            sites[1:] = [self._site('3', 'Mercer Island')]  # Sun-Peaks removed
+            self.driver.refresh()
+            self._assert_tab('0', 'the stored site was removed')
+            self._tap_tab(1)
+            self.driver.refresh()
+            self._assert_tab('1', 'the new pick replaces the stale one')
     def test_video_stream_custom_element_loads(self):
         """video-stream.js loads from go2rtc and registers the custom element.
 

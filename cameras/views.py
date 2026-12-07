@@ -547,6 +547,9 @@ def camera_feed_view(request):
             streams, hero = _with_hero(streams)
             sites.append({
                 'name': site['name'],
+                # What the page remembers the tab by (#128): the NVR's id, which
+                # names can't collide on ("Sun Peaks" and "Sun-Peaks" share a slug).
+                'key': f"nvr:{site['id']}" if site.get('id') is not None else f"name:{site['name']}",
                 'streams': streams,
                 'hero': hero,
             })
@@ -571,6 +574,7 @@ def camera_feed_view(request):
 
     return render(request, 'cameras/camera_feeds.html', {
         'sites': sites,
+        'site_keys': [s.get('key', '') for s in sites],
         'active_site': active_site,
         'watch_path': WATCH_PATH,
         'is_admin': admin,
