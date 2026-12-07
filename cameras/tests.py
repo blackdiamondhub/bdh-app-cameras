@@ -5824,6 +5824,44 @@ class BrokerTests(TestCase):
         self.assertEqual([n["uid"] for n in config.nvrs()], first)
         self.assertEqual(len(self.broker.ops("state.set")), writes, "filled once, not on every read")
 
+    def test_a_failed_uid_backfill_still_serves_the_sites(self):
+        """Fault injection (#128 review): the uid is optional, so when storing
+        it fails the read still returns the sites, as read (no uid, so the
+        tab isn't remembered), warns once, and a later read stores it.
+        An explicit settings save still reports the failure."""
+        from . import config, state
+        legacy = [{"id": "1", "host": "10.0.0.1", "name": "Home", "username": ""},
+                  {"id": "2", "host": "10.0.0.2", "name": "Cabin", "username": "", "uid": "kept"}]
+        self.broker.state[("cameras", "nvrs")] = [dict(n) for n in legacy]
+        self.broker.secrets.update({("cameras", "protect_api_key_1"): "k1",
+                                    ("cameras", "protect_api_key_2"): "k2"})
+        self.addCleanup(config.forget_sites)
+        config._uid_warned = False
+        self.addCleanup(setattr, config, "_uid_warned", False)
+        real_set = state.set
+        with patch.object(state, "set", side_effect=RuntimeError("broker said no")), \
+                patch.object(config, "protect_sites", _real_protect_sites), \
+                self.assertLogs("cameras.config", "WARNING") as logs:
+            for _ in range(3):
+                self.assertEqual([(n["id"], n.get("uid")) for n in config.nvrs()],
+                                 [("1", None), ("2", "kept")])
+                config.forget_sites()
+                self.assertEqual([(s["id"], s["uid"]) for s in config.protect_sites()],
+                                 [("1", ""), ("2", "kept")])
+            with self.assertRaises(RuntimeError):
+                config.save_nvrs(legacy)
+        self.assertEqual(len(logs.records), 1, "warned once, not on every read")
+        self.assertNotIn("broker said no", logs.output[0])
+        self.assertEqual(self.broker.state[("cameras", "nvrs")], legacy, "nothing stored")
+
+        self.assertIs(state.set, real_set)
+        uids = [n["uid"] for n in config.nvrs()]
+        self.assertRegex(uids[0], r"^[0-9a-f]{16}$")
+        self.assertEqual(uids[1], "kept")
+        self.assertEqual([n["uid"] for n in self.broker.state[("cameras", "nvrs")]], uids,
+                         "the later read stored it")
+        self.assertEqual([n["uid"] for n in config.nvrs()], uids)
+
     def test_a_re_added_nvr_is_a_new_site_on_the_cameras_page(self):
         """The class of the #128 review's slot bug: an NVR removed and another
         added gets the same id (the slot), but never the same uid, so the

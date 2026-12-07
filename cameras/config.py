@@ -1,10 +1,13 @@
 """Camera app settings: the go2rtc server and the UniFi Protect sites."""
+import logging
 import os
 import secrets as secrets_module
 import threading
 import time
 
 from bdh_sdk.settings import app_setting, as_bool
+
+log = logging.getLogger(__name__)
 
 
 def go2rtc_url():
@@ -50,6 +53,7 @@ def clean_door_map(raw):
 
 
 _uid_lock = threading.Lock()
+_uid_warned = False  # the failed-backfill warning is logged once until a write succeeds
 
 
 def new_uid():
@@ -76,13 +80,34 @@ def nvrs():
 
     raw = state.get(NVRS_KEY) or []
     if isinstance(raw, list) and not all(_has_uid(n) for n in raw if isinstance(n, dict)):
-        with _uid_lock:
-            raw = state.get(NVRS_KEY) or []  # again, under the lock: one fill
-            if not all(_has_uid(n) for n in raw if isinstance(n, dict)):
-                raw = [{**n, "uid": new_uid()} if isinstance(n, dict) and not _has_uid(n) else n
-                       for n in raw]
-                state.set(NVRS_KEY, raw)
+        raw = _backfill_uids(state, raw)
     return [n for n in raw if isinstance(n, dict) and n.get("id") and n.get("host")]
+
+
+def _backfill_uids(state, raw):
+    """Give uid-less NVRs a uid and store it; best effort.
+
+    The uid only lets the Cameras page remember a tab, so a failed write must
+    not break the read: serve the rows as read (no uid, so no remembered tab),
+    warn once, and try again on a later read. Unstored uids are never served;
+    they would change on every read.
+    """
+    global _uid_warned
+    with _uid_lock:
+        try:
+            fresh = state.get(NVRS_KEY) or []  # again, under the lock: one fill
+            if not isinstance(fresh, list) or all(_has_uid(n) for n in fresh if isinstance(n, dict)):
+                return fresh if isinstance(fresh, list) else raw
+            filled = [{**n, "uid": new_uid()} if isinstance(n, dict) and not _has_uid(n) else n
+                      for n in fresh]
+            state.set(NVRS_KEY, filled)
+        except Exception as exc:  # noqa: BLE001 - any broker/store failure
+            if not _uid_warned:
+                _uid_warned = True
+                log.warning("cameras: could not store NVR uids (%s); will retry", type(exc).__name__)
+            return raw
+        _uid_warned = False
+        return filled
 
 
 def save_nvrs(items):
