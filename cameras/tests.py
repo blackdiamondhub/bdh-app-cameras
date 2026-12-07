@@ -2330,11 +2330,15 @@ class _OneAtATime:
     """
 
     split = None  # see split_page_delivery
+    hub_origin = None  # see hub_proxy_frame_headers
 
     def __init__(self, app):
         self.app = app
 
     def __call__(self, environ, start_response):
+        hub_origin = _OneAtATime.hub_origin
+        if hub_origin:
+            start_response = _framed_by(hub_origin, start_response)
         with _LIVE_DB:
             result = self.app(environ, start_response)
             try:
@@ -2371,6 +2375,27 @@ def split_page_delivery(path, marker=b'class="camera-grid site-panel', pause=1.0
         yield
     finally:
         _OneAtATime.split = None
+
+
+def _framed_by(hub_origin, start_response):
+    def rewritten(status, headers, exc_info=None):
+        headers = [(k, v) for k, v in headers if k.lower() != 'x-frame-options']
+        headers.append(('Content-Security-Policy', f'frame-ancestors {hub_origin}'))
+        return start_response(status, headers, exc_info)
+    return rewritten
+
+
+@contextlib.contextmanager
+def hub_proxy_frame_headers(hub_origin):
+    """The hub's app proxy's framing headers on every response: the app's
+    X-Frame-Options dropped, ``frame-ancestors <hub origin>`` added
+    (BlackDiamondHub broker/proxy.py DROP_RESPONSE and response_headers),
+    so the hub shell on another origin can frame the app."""
+    _OneAtATime.hub_origin = hub_origin
+    try:
+        yield
+    finally:
+        _OneAtATime.hub_origin = None
 
 
 class _OneAtATimeServer(ThreadedWSGIServer):
@@ -2626,7 +2651,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                 patch('cameras.views._register_streams_with_go2rtc'):
             yield
 
-    def _shown(self):
+    def _site_shown(self):
         return self.driver.execute_script(
             "return document.readyState === 'complete' && "
             "[document.querySelector('.site-tab.active')?.dataset.site, "
@@ -2642,10 +2667,10 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
 
         want = [expected, expected, 1, 1, False]
         try:
-            WebDriverWait(self.driver, 10).until(lambda d: self._shown() == want)
+            WebDriverWait(self.driver, 10).until(lambda d: self._site_shown() == want)
         except TimeoutException:
             pass  # the assertion below says what was shown instead
-        self.assertEqual(self._shown(), want, why)
+        self.assertEqual(self._site_shown(), want, why)
 
     def _tap_tab(self, index):
         from selenium.webdriver.common.by import By
@@ -2661,17 +2686,19 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         """Open the page as the hub does and switch into it.
 
         broker/templates/broker/shell.html serves the app in an iframe with
-        these sandbox flags, on the app's own port (broker/views.py
-        ``_app_src``: ``remote.app_origin(spec.port, ...)``), so the app is a
-        different origin of the same site as the shell. Here the shell is the
-        live server's own port and the app the front port.
+        these sandbox and allow attributes, on the app's own port
+        (broker/views.py ``_app_src``: ``remote.app_origin(spec.port, ...)``),
+        so the app is a different origin of the same site as the shell, and
+        the app proxy's headers let the shell frame it. Here the shell is the
+        live server's own port and the app the front port; the calling test
+        wraps this in ``hub_proxy_frame_headers(self._shell_origin())``.
         """
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.support.ui import WebDriverWait
 
         self.driver.switch_to.default_content()
-        self.driver.get(f'http://{self.host}:{self.server_thread.port}/no-such-page/')
+        self.driver.get(f'{self._shell_origin()}/no-such-page/')
         self.driver.execute_script(
             "const f = document.createElement('iframe');"
             "f.id = 'bdh-app-frame'; f.setAttribute('sandbox', arguments[1]);"
@@ -2681,7 +2708,13 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             self.live_server_url + path, self.SHELL_SANDBOX)
         WebDriverWait(self.driver, 10).until(EC.frame_to_be_available_and_switch_to_it((By.ID, 'bdh-app-frame')))
         self.assertNotEqual(self.driver.execute_script("return location.origin"),
-                            f'http://{self.host}:{self.server_thread.port}', 'the app is on its own origin')
+                            self._shell_origin(), 'the app is on its own origin')
+        WebDriverWait(self.driver, 10).until(
+            lambda d: d.execute_script("return !!document.querySelector('.site-tab')"),
+            'the shell frames the Cameras page')
+
+    def _shell_origin(self):
+        return f'http://{self.host}:{self.server_thread.port}'
 
     def test_picked_site_tab_survives_every_reload_and_refresh(self):
         """The class of #128: a background reload or refresh must not reset the
@@ -2693,7 +2726,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         page = f'{self.live_server_url}/cameras/'
         sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Mercer Island')]
         try:
-            with self._serving_sites(sites):
+            with self._serving_sites(sites), hub_proxy_frame_headers(self._shell_origin()):
                 self.driver.get(page)
                 self._assert_tab('0', 'a device that never picked a tab opens the first')
                 self._tap_tab(1)
@@ -2739,6 +2772,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                 self._tap_tab(1)
                 self._in_shell()
                 self._assert_tab('1', 'shell reloaded after picking the second tab in its iframe')
+
+                # The framed app and the app opened on its own share the pick.
+                self._tap_tab(0)
+                self.driver.switch_to.default_content()
+                self.driver.get(page)
+                self._assert_tab('0', 'opened on its own after picking in the shell')
         finally:
             self.driver.switch_to.default_content()
 
