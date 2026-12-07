@@ -1,6 +1,5 @@
 import contextlib
 import json
-import threading
 import unittest
 import urllib.request
 import urllib.parse
@@ -2316,20 +2315,11 @@ class WebsocketFront:
             await conn.close()
 
 
-_LIVE_DB = threading.RLock()
-
-
-class _OneAtATime:
-    """A WSGI app that runs one request at a time, body and close included.
-
-    With SQLite in memory, the live server hands every request thread the
-    same database connection. Two requests using it at once break its
-    state ("IndexError: pop from empty list" in atomic(), a session read
-    that comes back short), and a session that fails to load is taken as
-    gone: the response deletes the session cookie, and the page's next
-    POST fails its CSRF check (the talk and unlock flakes). The hub's
-    display heartbeat and load reports made overlapping requests common.
-    """
+class _LiveServerHooks:
+    """A WSGI wrapper for test-only server behaviour: the hub proxy's
+    framing headers and a page delivered in two parts. Requests run
+    concurrently, as on a hub (no turn-taking: the selenium job runs on
+    Postgres, one connection per request thread, bdh-sdk#102)."""
 
     split = None  # see split_page_delivery
     hub_origin = None  # see hub_proxy_frame_headers
@@ -2338,21 +2328,19 @@ class _OneAtATime:
         self.app = app
 
     def __call__(self, environ, start_response):
-        hub_origin = _OneAtATime.hub_origin
+        hub_origin = _LiveServerHooks.hub_origin
         if hub_origin:
             start_response = _framed_by(hub_origin, start_response)
-        with _LIVE_DB:
-            result = self.app(environ, start_response)
-            try:
-                body = b"".join(result)
-            finally:
-                if hasattr(result, "close"):
-                    result.close()  # request_finished uses the connection too
-        split = _OneAtATime.split
-        if split and environ.get("PATH_INFO") == split[0]:
-            return _slow_tail(body, *split[1:])
-        return [body]
-
+        result = self.app(environ, start_response)
+        split = _LiveServerHooks.split
+        if not (split and environ.get("PATH_INFO") == split[0]):
+            return result
+        try:
+            body = b"".join(result)
+        finally:
+            if hasattr(result, "close"):
+                result.close()
+        return _slow_tail(body, *split[1:])
 
 def _slow_tail(body, marker, pause):
     """``body`` up to the first ``<script`` after the last ``marker``, then
@@ -2372,11 +2360,11 @@ def split_page_delivery(path, marker=b'class="camera-grid site-panel', pause=1.0
     and every panel arrive, then nothing for ``pause`` seconds, then the
     scripts after the panels and the rest of the page. The browser paints the
     part it has in the meantime."""
-    _OneAtATime.split = (path, marker, pause)
+    _LiveServerHooks.split = (path, marker, pause)
     try:
         yield
     finally:
-        _OneAtATime.split = None
+        _LiveServerHooks.split = None
 
 
 def _framed_by(hub_origin, start_response):
@@ -2393,42 +2381,34 @@ def hub_proxy_frame_headers(hub_origin):
     X-Frame-Options dropped, ``frame-ancestors <hub origin>`` added
     (BlackDiamondHub broker/proxy.py DROP_RESPONSE and response_headers),
     so the hub shell on another origin can frame the app."""
-    _OneAtATime.hub_origin = hub_origin
+    _LiveServerHooks.hub_origin = hub_origin
     try:
         yield
     finally:
-        _OneAtATime.hub_origin = None
+        _LiveServerHooks.hub_origin = None
 
 
-class _OneAtATimeServer(ThreadedWSGIServer):
+class _LiveServerHooksServer(ThreadedWSGIServer):
     def set_app(self, application):
-        super().set_app(_OneAtATime(application))
+        super().set_app(_LiveServerHooks(application))
 
 
-class _OneAtATimeServerThread(LiveServerThread):
-    server_class = _OneAtATimeServer
+class _LiveServerHooksThread(LiveServerThread):
+    server_class = _LiveServerHooksServer
 
 
 class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
     """The live server, with the app's websockets (see :class:`WebsocketFront`).
 
-    Requests and the websockets' database calls take turns on the shared
-    in-memory connection (see :class:`_OneAtATime`).
+    Live-server tests are tagged selenium and run on Postgres (bdh-sdk#102),
+    where each request thread has its own database connection, so requests
+    may overlap the way they do on a hub.
     """
-    server_thread_class = _OneAtATimeServerThread
+
+    server_thread_class = _LiveServerHooksThread
 
     @classmethod
     def setUpClass(cls):
-        from asgiref.sync import SyncToAsync
-        from channels.db import DatabaseSyncToAsync
-
-        for kind in (SyncToAsync, DatabaseSyncToAsync):
-            def one_at_a_time(self, *args, _real=kind.thread_handler, **kwargs):
-                with _LIVE_DB:
-                    return _real(self, *args, **kwargs)
-            patcher = patch.object(kind, "thread_handler", one_at_a_time)
-            patcher.start()
-            cls.addClassCleanup(patcher.stop)
         super().setUpClass()
         cls.ws_front = WebsocketFront(cls.server_thread.port, cls.server_thread.connections_override)
         cls.addClassCleanup(cls.ws_front.stop)
@@ -2438,11 +2418,15 @@ class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
         return f"http://{cls.host}:{cls.ws_front.port}"
 
 
+@tag('selenium')
 @override_settings(**protect_settings([]))
 class LiveServerOverlapTests(WebsocketLiveServerTestCase):
     """The class of the talk and unlock flakes: pages whose requests overlap
     (the hub's display heartbeat and load reports, the page's own diag
-    beacons) must keep their session, so their next POST passes CSRF."""
+    beacons) must keep their session, so their next POST passes CSRF.
+
+    Tagged selenium so it runs on Postgres with real overlapping requests;
+    on in-memory SQLite they share one connection (bdh-sdk#102)."""
 
     def test_overlapping_page_loads_keep_their_session(self):
         import re
@@ -2936,70 +2920,16 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         error that killed the new WebSocket, resulting in a 15-second delay
         before RECONNECT_TIMEOUT triggered a retry.
 
-        The test clicks the fullscreen overlay, waits for the fullscreen API
-        to engage, then verifies a new WebSocket reaches OPEN state within
-        5 seconds.  We check WebSocket state rather than video.readyState
-        because Chrome headless may not render video in fullscreen mode, but
-        the WS connection — which is what safeDisconnect protects — is
-        fully testable.  If the race condition regresses, the WS gets killed
-        and won't reopen for 15s, causing this test to time out.
+        The test taps a camera with a low-res stream, so fullscreen opens a
+        new high-res connection, and requires a socket opened after the tap
+        to be up within 5 seconds.  We check the connection rather than
+        video.readyState because Chrome headless may not render video in
+        fullscreen mode, but the connection, which is what safeDisconnect
+        protects, is fully testable.  If the race condition regresses, the
+        new socket gets killed and won't reopen for 15s, failing the wait.
         """
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
-        import time
-
-        self.driver.get(f'{self.live_server_url}/cameras/')
-
-        # Wait for video-stream custom element and initial stream data
-        WebDriverWait(self.driver, 15).until(
-            lambda d: d.execute_script(
-                "return customElements.get('video-stream') !== undefined"
-            )
-        )
-        self._wait_for_grid_video()
-
-        # Find test_cam — it's registered in go2rtc by setUpClass and the
-        # view falls back to the go2rtc stream list (UNIFI_PROTECT_SITES=[]).
-        test_cam = self.driver.find_element(
-            By.CSS_SELECTOR, 'video-stream[data-stream-name="test_cam"]'
-        )
-        card = test_cam.find_element(By.XPATH, '..')
-        overlay = card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay')
-        overlay.click()
-
-        # Verify fullscreen engaged (or skip if browser blocks it)
-        try:
-            WebDriverWait(self.driver, 3).until(
-                lambda d: d.execute_script(
-                    "return document.fullscreenElement !== null"
-                )
-            )
-        except Exception:
-            self.skipTest("Browser did not enter fullscreen")
-
-        # The critical assertion: the fullscreen stream must connect
-        # within 5 seconds.  The old bug caused the new WS to
-        # be killed by the stale onclose/video-error handlers, leaving ws
-        # null until RECONNECT_TIMEOUT (15s) fired.
-        start = time.time()
-        ws_open = WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("""
-                const fs = document.fullscreenElement;
-                if (!fs) return false;
-                const el = fs.querySelector('video-stream');
-                if (!el) return false;
-                // video-rtc closes and nulls ws once WebRTC wins, so
-                // either transport being up counts as connected.
-                return el.pcState === WebSocket.OPEN ||
-                    (!!el.ws && el.ws.readyState === WebSocket.OPEN);
-            """)
-        )
-        elapsed = time.time() - start
-        self.assertTrue(
-            ws_open,
-            f"Fullscreen stream did not connect within 5s "
-            f"(took {elapsed:.1f}s) — safeDisconnect may be broken"
-        )
+        card = self._open_hi_low_grid()
+        self._enter_fullscreen_new_stream(card, timeout=5)
 
     def test_admin_grid_hides_replay_media(self):
         """Admin-only replay players stay hidden until fullscreen replay.
@@ -3070,8 +3000,45 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             self.addCleanup(self.driver.execute_cdp_cmd,
                             'Page.removeScriptToEvaluateOnNewDocument', script)
 
+    # Chromium sets document.fullscreenElement before it fires
+    # fullscreenchange (next animation frame), and the page applies sound,
+    # talk and stream state in its fullscreenchange handlers. Waiting on
+    # fullscreenElement alone can act or assert before they ran (#116).
+    # This listener is added after the page's, so it runs after them.
+    FS_WATCH = """
+        if (!window.__fsHandled) {
+            window.__fsHandled = {n: 0, el: null};
+            document.addEventListener('fullscreenchange', () => {
+                window.__fsHandled.n++;
+                window.__fsHandled.el = document.fullscreenElement;
+            });
+        }
+        return window.__fsHandled.n;
+    """
+
+    def _watch_fullscreen(self):
+        """Start counting handled fullscreenchanges; returns the count so far."""
+        return self.driver.execute_script(self.FS_WATCH)
+
+    def _wait_fullscreen_handled(self, since, element, timeout=3):
+        """Wait until the page has handled a fullscreenchange after `since`
+        that left `element` (None: nothing) in fullscreen.
+
+        CI's Chrome supports fullscreen, so not getting there is a failure,
+        never a skip."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        WebDriverWait(self.driver, timeout).until(
+            lambda d: d.execute_script(
+                "const h = window.__fsHandled;"
+                "return h.n > arguments[1] && h.el === arguments[0]"
+                " && document.fullscreenElement === arguments[0];", element, since),
+            'the page never handled ' + ('leaving fullscreen' if element is None
+                                         else 'entering fullscreen on the tapped card'))
+
     def _open_talk_page(self, bridge=True, mic_only=False):
-        """Camera page in fullscreen on the door1 camera."""
+        """Camera page in fullscreen on the door1 camera, once the page has
+        handled entering it."""
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
 
@@ -3079,13 +3046,180 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.driver.get(f'{self.live_server_url}/cameras/')
         card = WebDriverWait(self.driver, 10).until(
             lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="door1"]'))
+        seen = self._watch_fullscreen()
         card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
-        try:
-            WebDriverWait(self.driver, 3).until(
-                lambda d: d.execute_script("return document.fullscreenElement === arguments[0]", card))
-        except Exception:
-            self.skipTest('Browser did not enter fullscreen')
+        self._wait_fullscreen_handled(seen, card)
         return card
+
+    # The fullscreen stream tests watch the transition itself, so they need
+    # one: with a low-res stream the grid plays test_cam_low and fullscreen
+    # opens test_cam in a second, new player (hiStream), and leaving
+    # fullscreen restarts the grid player. A camera without one keeps its
+    # grid stream on entry, and the tests could pass on that old connection.
+    def _use_hi_low_cam(self):
+        """test_cam as a camera with a low-res stream (go2rtc test_cam_low)."""
+        # Its own size gives it its own ffmpeg command and RTSP path (see
+        # test_fullscreen_close_after_next_exits_completely).
+        source = urllib.parse.quote('ffmpeg:virtual?video&size=320x240#video=h264', safe='')
+        req = urllib.request.Request(
+            f'{GO2RTC_CI_URL}/api/streams?name=test_cam_low&src={source}', method='PUT', data=b'')
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+        self.addCleanup(lambda: urllib.request.urlopen(urllib.request.Request(
+            f'{GO2RTC_CI_URL}/api/streams?src=test_cam_low', method='DELETE'), timeout=10))
+        cams = [{'name': 'Test Site', 'host': '192.168.10.1', 'cameras': [
+            {'name': 'Test Cam', 'stream_name': 'test_cam', 'rtsp_url': 'rtsps://x',
+             'rtsp_url_low': 'rtsps://x_low', 'camera_id': 'cam1', 'is_ptz': False,
+             'ptz_presets': 0},
+        ]}]
+        for p in (
+            patch('cameras.config.protect_sites', return_value=[{'name': 'Test Site'}]),
+            patch('cameras.views.get_protect_cameras', return_value=cams),
+            patch('cameras.views._register_streams_with_go2rtc'),
+            patch('cameras.views._cached_poster', return_value=None),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        # Cleanups run LIFO: leave the page before test_cam_low goes away.
+        self.addCleanup(self.driver.get, 'about:blank')
+
+    # Logs every socket that opens (with its go2rtc stream) and every socket
+    # error, so a test can require a connection opened after a point.
+    SOCKETS = """
+        if (!window.__ws) {
+            window.__ws = {opened: [], errors: []};
+            const Orig = window.WebSocket;
+            const Tracked = function (url, protocols) {
+                const ws = protocols ? new Orig(url, protocols) : new Orig(url);
+                const src = new URL(url, location.href).searchParams.get('src');
+                ws.addEventListener('open', () => window.__ws.opened.push(src));
+                ws.addEventListener('error', () => window.__ws.errors.push(
+                    {url, time: Date.now(), readyState: ws.readyState}));
+                return ws;
+            };
+            Tracked.prototype = Orig.prototype;
+            for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) Tracked[k] = Orig[k];
+            window.WebSocket = Tracked;
+        }
+        return window.__ws.opened.length;
+    """
+
+    def _track_sockets(self):
+        """Start logging sockets; returns how many have opened so far."""
+        return self.driver.execute_script(self.SOCKETS)
+
+    def _open_hi_low_grid(self):
+        """The camera page with test_cam's grid tile showing frames; returns the card."""
+        from selenium.webdriver.common.by import By
+
+        self._use_hi_low_cam()
+        self.driver.get(f'{self.live_server_url}/cameras/')
+        self._wait_for_grid_video()
+        self._track_sockets()
+        return self.driver.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="cam1"]')
+
+    def _enter_fullscreen_new_stream(self, card, timeout=5):
+        """Tap the tile and require a NEW high-res connection, opened after
+        the tap and still up (a socket the page killed doesn't count)."""
+        from selenium.webdriver.common.by import By
+
+        opened = self._track_sockets()
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        self._until(timeout, """
+                const [card, since] = arguments;
+                const hi = card.querySelector('video-stream.cam-hi');
+                if (!hi || !hi.dataset.active) return false;
+                if (!window.__ws.opened.slice(since).includes('test_cam')) return false;
+                // video-rtc closes and nulls ws once WebRTC wins, so
+                // either transport being up counts as connected.
+                return hi.pcState === WebSocket.OPEN ||
+                    (!!hi.ws && hi.ws.readyState === WebSocket.OPEN);
+            """, (card, opened),
+            f'no new high-res connection up within {timeout}s of entering fullscreen '
+            '(safeDisconnect may be broken)', card, opened)
+
+    STREAM_STATE = """
+        const [card, since] = arguments;
+        return {state: card.dataset.state, classes: card.className,
+                opened: window.__ws.opened.slice(since), errors: window.__ws.errors.length,
+                afterExit: window.__afterExit || null,
+                players: [...card.querySelectorAll('video-stream')].map(el => ({
+                    cls: el.className, mode: el.mode, active: !!el.dataset.active,
+                    ws: el.ws ? el.ws.readyState : null, pc: el.pc ? el.pc.connectionState : null,
+                    ready: el.video ? el.video.readyState : null,
+                    t: el.video ? el.video.currentTime : null}))};
+    """
+
+    def _until(self, timeout, script, args, message, card, since):
+        """WebDriverWait on a script; on timeout fail with the card's players,
+        their transports and the sockets opened since `since`."""
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        try:
+            WebDriverWait(self.driver, timeout).until(lambda d: d.execute_script(script, *args))
+        except TimeoutException:
+            self.fail(f'{message}; page: {self.driver.execute_script(self.STREAM_STATE, card, since)}')
+
+    # Armed by leaving fullscreen: notes what the grid player had at that
+    # moment, then counts frames it presents from a different source, so
+    # frames buffered before the transition never count.
+    GRID_AFTER_EXIT = """
+        const el = arguments[0], v = el.video;
+        const src = () => v.srcObject || v.src;
+        const a = window.__afterExit = {armed: false, old: null, frames: 0};
+        document.addEventListener('fullscreenchange', () => {
+            if (document.fullscreenElement || a.armed) return;
+            Object.assign(a, {armed: true, old: src(), active: !!el.dataset.active,
+                              framed: el.classList.contains('has-frame')});
+        });
+        const tick = () => {
+            if (a.armed && src() && src() !== a.old) a.frames++;
+            v.requestVideoFrameCallback(tick);
+        };
+        v.requestVideoFrameCallback(tick);
+    """
+
+    def _exit_fullscreen_grid_recovers(self, card, timeout=10):
+        """Leave fullscreen and require the grid tile to be stopped, then
+        reconnected (a new socket) and showing new frames."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        low = card.find_element('css selector', 'video-stream:not(.cam-hi)')
+        self.driver.execute_script(self.GRID_AFTER_EXIT, low)
+        opened = self._track_sockets()
+        seen = self._watch_fullscreen()
+        self.driver.execute_script("document.exitFullscreen()")
+        self._wait_fullscreen_handled(seen, None)
+        at_exit = self.driver.execute_script("return window.__afterExit")
+        self.assertTrue(at_exit['armed'])
+        self.assertEqual((at_exit['active'], at_exit['framed']), (False, False),
+                         'leaving fullscreen must stop the grid player and hide its old frame')
+        WebDriverWait(self.driver, 2).until(
+            lambda d: d.execute_script("return !document.querySelector('.cam-card.fs-pending')"),
+            'fullscreen cover left on a tile after exit')
+        self._until(
+            timeout,
+            "return window.__ws.opened.slice(arguments[0]).includes('test_cam_low')"
+            " && window.__afterExit.frames >= 2", (opened,),
+            f'grid stream did not reconnect and show new frames within {timeout}s of leaving fullscreen',
+            card, opened)
+
+    def _wait_talk_started(self):
+        """Wait for the first bridge call and check it started talk.
+
+        A failed talk-prepare POST also reaches the bridge, as a lone
+        ['stop'] from talkFailed; waiting for "any call" took that for a
+        start and failed later on a missing second call (#116)."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        WebDriverWait(self.driver, 5).until(
+            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
+        self.assertEqual(self.driver.execute_script("return window.__talkCalls"),
+                         [['start', 'tk1', self._page_port()]],
+                         'talk never started (the prepare POST failed?)')
 
     def _page_port(self):
         """Talk goes to the page's own port (the app relays it to go2rtc)."""
@@ -3120,10 +3254,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertTrue(self._shown(card, '.cam-talk'))
 
         card.find_element(By.CSS_SELECTOR, '.cam-talk').click()
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
-        self.assertEqual(self.driver.execute_script("return window.__talkCalls"),
-                         [['start', 'tk1', self._page_port()]])
+        self._wait_talk_started()
         self.assertEqual(spk.get_attribute('aria-pressed'), 'true')
         self.assertEqual(card.get_attribute('data-talk'), 'connecting')
 
@@ -3143,12 +3274,10 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
 
     def test_talk_error_shows_generic_toast(self):
         from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
 
         card = self._open_talk_page()
         card.find_element(By.CSS_SELECTOR, '.cam-talk').click()
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
+        self._wait_talk_started()
         self.driver.execute_script("bdhTalk.state('error', 'permission denied', 's1')")
         toast = card.find_element(By.CSS_SELECTOR, '.cam-talk-toast')
         self.assertTrue(self._shown(card, '.cam-talk-toast.show'))
@@ -3197,12 +3326,9 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.driver.get(f'{self.live_server_url}/cameras/')
         card = WebDriverWait(self.driver, 10).until(
             lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="door1"]'))
+        seen = self._watch_fullscreen()
         card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
-        try:
-            WebDriverWait(self.driver, 3).until(
-                lambda d: d.execute_script("return document.fullscreenElement === arguments[0]", card))
-        except Exception:
-            self.skipTest('Browser did not enter fullscreen')
+        self._wait_fullscreen_handled(seen, card)
         WebDriverWait(self.driver, 3).until(lambda d: self._shown(card, '.cam-unlock'))
         return card, mock
 
@@ -3286,10 +3412,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertGreater(box[1], box[3] - 60)
 
         card.find_element(By.CSS_SELECTOR, '.cam-talk').click()
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
-        self.assertEqual(self.driver.execute_script("return window.__talkCalls"),
-                         [['start', 'tk1', self._page_port()]])
+        self._wait_talk_started()
 
         # What MainActivity.talkJs does from the top frame
         self.driver.switch_to.default_content()
@@ -3654,7 +3777,6 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
         from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
 
         self.driver.get(f'{self.live_server_url}/cameras/')
         self.driver.execute_script("localStorage.clear()")
@@ -3664,12 +3786,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         spk.click()
         self.assertEqual(spk.get_attribute('aria-pressed'), 'false')
 
+        seen = self._watch_fullscreen()
         self.driver.execute_script("document.exitFullscreen()")
-        WebDriverWait(self.driver, 3).until(
-            lambda d: d.execute_script("return document.fullscreenElement === null"))
+        self._wait_fullscreen_handled(seen, None)
+        seen = self._watch_fullscreen()
         card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
-        WebDriverWait(self.driver, 3).until(
-            lambda d: d.execute_script("return document.fullscreenElement === arguments[0]", card))
+        self._wait_fullscreen_handled(seen, card)
         self.assertEqual(spk.get_attribute('aria-pressed'), 'false')
 
     def test_slow_fullscreen_transition_never_shows_grid(self):
@@ -3753,15 +3875,9 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         )
 
         first = self.driver.find_elements(By.CSS_SELECTOR, '.cam-card')[0]
+        seen = self._watch_fullscreen()
         first.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
-        try:
-            WebDriverWait(self.driver, 3).until(
-                lambda d: d.execute_script(
-                    "return document.fullscreenElement !== null"
-                )
-            )
-        except Exception:
-            self.skipTest("Browser did not enter fullscreen")
+        self._wait_fullscreen_handled(seen, first)
 
         first.find_element(By.CSS_SELECTOR, '.cam-fs-next').click()
         WebDriverWait(self.driver, 3).until(
@@ -3785,191 +3901,31 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
 
         Verifies that stopStreams + initStreams via safeDisconnect properly
         tears down the fullscreen connection and re-establishes low-quality
-        grid streams without getting stuck in a reconnect loop.
+        grid streams without getting stuck in a reconnect loop.  Recovery
+        means a new grid connection and new frames: the frame and source
+        the player had before leaving fullscreen don't count.
         """
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
-        import time
-
-        self.driver.get(f'{self.live_server_url}/cameras/')
-
-        # Wait for initial streams
-        WebDriverWait(self.driver, 15).until(
-            lambda d: d.execute_script(
-                "return customElements.get('video-stream') !== undefined"
-            )
-        )
-        self._wait_for_grid_video()
-
-        # Enter fullscreen on the test_cam card
-        test_cam = self.driver.find_element(
-            By.CSS_SELECTOR, 'video-stream[data-stream-name="test_cam"]'
-        )
-        card = test_cam.find_element(By.XPATH, '..')
-        overlay = card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay')
-        overlay.click()
-
-        try:
-            WebDriverWait(self.driver, 3).until(
-                lambda d: d.execute_script(
-                    "return document.fullscreenElement !== null"
-                )
-            )
-        except Exception:
-            self.skipTest("Browser did not enter fullscreen")
-
-        # Wait for fullscreen stream's WebSocket to open
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("""
-                const fs = document.fullscreenElement;
-                if (!fs) return false;
-                const el = fs.querySelector('video-stream');
-                if (!el) return false;
-                // video-rtc closes and nulls ws once WebRTC wins, so
-                // either transport being up counts as connected.
-                return el.pcState === WebSocket.OPEN ||
-                    (!!el.ws && el.ws.readyState === WebSocket.OPEN);
-            """)
-        )
-
-        # Exit fullscreen
-        self.driver.execute_script("document.exitFullscreen()")
-
-        # Wait for fullscreen to exit
-        WebDriverWait(self.driver, 3).until(
-            lambda d: d.execute_script(
-                "return document.fullscreenElement === null"
-            )
-        )
-        WebDriverWait(self.driver, 2).until(
-            lambda d: d.execute_script(
-                "return !document.querySelector('.cam-card.fs-pending')"
-            ),
-            'fullscreen cover left on a tile after exit',
-        )
-
-        # Grid streams should recover — at least one video element should
-        # reach readyState >= 2 within 10 seconds
-        start = time.time()
-        has_data = WebDriverWait(self.driver, 10).until(
-            lambda d: d.execute_script("""
-                const els = document.querySelectorAll('video-stream');
-                for (const el of els) {
-                    const v = el.querySelector('video') || el.video;
-                    if (v && v.readyState >= 2) return true;
-                }
-                return false;
-            """)
-        )
-        elapsed = time.time() - start
-        self.assertTrue(
-            has_data,
-            f"Grid streams did not recover within 10s after fullscreen exit "
-            f"(took {elapsed:.1f}s)"
-        )
+        card = self._open_hi_low_grid()
+        self._enter_fullscreen_new_stream(card)
+        self._exit_fullscreen_grid_recovers(card, timeout=10)
 
     def test_no_websocket_errors_during_fullscreen_cycle(self):
         """No WebSocket connection failures occur during fullscreen enter/exit.
 
-        Monitors the browser console for WebSocket errors that would indicate
-        the race condition where onclose() kills the new WebSocket or the
-        video error handler closes it prematurely.
+        Monitors every socket for errors that would indicate the race
+        condition where onclose() kills the new WebSocket or the video error
+        handler closes it prematurely.
         """
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
         import time
 
-        # Enable browser logging
-        self.driver.get(f'{self.live_server_url}/cameras/')
-
-        # Wait for initial stream
-        WebDriverWait(self.driver, 15).until(
-            lambda d: d.execute_script(
-                "return customElements.get('video-stream') !== undefined"
-            )
-        )
-        self._wait_for_grid_video()
-
-        # Inject WebSocket error tracker before fullscreen
-        self.driver.execute_script("""
-            window.__wsErrors = [];
-            const OrigWebSocket = window.WebSocket;
-            window.WebSocket = function(url, protocols) {
-                const ws = protocols
-                    ? new OrigWebSocket(url, protocols)
-                    : new OrigWebSocket(url);
-                ws.addEventListener('error', () => {
-                    window.__wsErrors.push({
-                        url: url,
-                        time: Date.now(),
-                        readyState: ws.readyState
-                    });
-                });
-                return ws;
-            };
-            window.WebSocket.prototype = OrigWebSocket.prototype;
-            window.WebSocket.CONNECTING = OrigWebSocket.CONNECTING;
-            window.WebSocket.OPEN = OrigWebSocket.OPEN;
-            window.WebSocket.CLOSING = OrigWebSocket.CLOSING;
-            window.WebSocket.CLOSED = OrigWebSocket.CLOSED;
-        """)
-
-        # Enter fullscreen on the test_cam card
-        test_cam = self.driver.find_element(
-            By.CSS_SELECTOR, 'video-stream[data-stream-name="test_cam"]'
-        )
-        card = test_cam.find_element(By.XPATH, '..')
-        overlay = card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay')
-        overlay.click()
-
-        try:
-            WebDriverWait(self.driver, 3).until(
-                lambda d: d.execute_script(
-                    "return document.fullscreenElement !== null"
-                )
-            )
-        except Exception:
-            self.skipTest("Browser did not enter fullscreen")
-
-        # Wait for fullscreen stream's WebSocket to open
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("""
-                const fs = document.fullscreenElement;
-                if (!fs) return false;
-                const el = fs.querySelector('video-stream');
-                if (!el) return false;
-                // video-rtc closes and nulls ws once WebRTC wins, so
-                // either transport being up counts as connected.
-                return el.pcState === WebSocket.OPEN ||
-                    (!!el.ws && el.ws.readyState === WebSocket.OPEN);
-            """)
-        )
-
-        # Exit fullscreen
-        self.driver.execute_script("document.exitFullscreen()")
-        WebDriverWait(self.driver, 3).until(
-            lambda d: d.execute_script(
-                "return document.fullscreenElement === null"
-            )
-        )
-
-        # Wait for grid to recover
-        WebDriverWait(self.driver, 10).until(
-            lambda d: d.execute_script("""
-                const els = document.querySelectorAll('video-stream');
-                for (const el of els) {
-                    const v = el.querySelector('video') || el.video;
-                    if (v && v.readyState >= 2) return true;
-                }
-                return false;
-            """)
-        )
+        card = self._open_hi_low_grid()
+        self._enter_fullscreen_new_stream(card)
+        self._exit_fullscreen_grid_recovers(card)
 
         # Give a brief moment for any deferred errors to fire
         time.sleep(1)
 
-        # Check for WebSocket errors
-        ws_errors = self.driver.execute_script("return window.__wsErrors || []")
+        ws_errors = self.driver.execute_script("return window.__ws.errors")
         self.assertEqual(
             len(ws_errors), 0,
             f"WebSocket errors occurred during fullscreen cycle: {ws_errors}"
