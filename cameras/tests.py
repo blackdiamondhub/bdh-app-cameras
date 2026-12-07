@@ -1,6 +1,5 @@
 import contextlib
 import json
-import threading
 import unittest
 import urllib.request
 import urllib.parse
@@ -2316,20 +2315,11 @@ class WebsocketFront:
             await conn.close()
 
 
-_LIVE_DB = threading.RLock()
-
-
-class _OneAtATime:
-    """A WSGI app that runs one request at a time, body and close included.
-
-    With SQLite in memory, the live server hands every request thread the
-    same database connection. Two requests using it at once break its
-    state ("IndexError: pop from empty list" in atomic(), a session read
-    that comes back short), and a session that fails to load is taken as
-    gone: the response deletes the session cookie, and the page's next
-    POST fails its CSRF check (the talk and unlock flakes). The hub's
-    display heartbeat and load reports made overlapping requests common.
-    """
+class _LiveServerHooks:
+    """A WSGI wrapper for test-only server behaviour: the hub proxy's
+    framing headers and a page delivered in two parts. Requests run
+    concurrently, as on a hub (no turn-taking: the selenium job runs on
+    Postgres, one connection per request thread, bdh-sdk#102)."""
 
     split = None  # see split_page_delivery
     hub_origin = None  # see hub_proxy_frame_headers
@@ -2338,21 +2328,19 @@ class _OneAtATime:
         self.app = app
 
     def __call__(self, environ, start_response):
-        hub_origin = _OneAtATime.hub_origin
+        hub_origin = _LiveServerHooks.hub_origin
         if hub_origin:
             start_response = _framed_by(hub_origin, start_response)
-        with _LIVE_DB:
-            result = self.app(environ, start_response)
-            try:
-                body = b"".join(result)
-            finally:
-                if hasattr(result, "close"):
-                    result.close()  # request_finished uses the connection too
-        split = _OneAtATime.split
-        if split and environ.get("PATH_INFO") == split[0]:
-            return _slow_tail(body, *split[1:])
-        return [body]
-
+        result = self.app(environ, start_response)
+        split = _LiveServerHooks.split
+        if not (split and environ.get("PATH_INFO") == split[0]):
+            return result
+        try:
+            body = b"".join(result)
+        finally:
+            if hasattr(result, "close"):
+                result.close()
+        return _slow_tail(body, *split[1:])
 
 def _slow_tail(body, marker, pause):
     """``body`` up to the first ``<script`` after the last ``marker``, then
@@ -2372,11 +2360,11 @@ def split_page_delivery(path, marker=b'class="camera-grid site-panel', pause=1.0
     and every panel arrive, then nothing for ``pause`` seconds, then the
     scripts after the panels and the rest of the page. The browser paints the
     part it has in the meantime."""
-    _OneAtATime.split = (path, marker, pause)
+    _LiveServerHooks.split = (path, marker, pause)
     try:
         yield
     finally:
-        _OneAtATime.split = None
+        _LiveServerHooks.split = None
 
 
 def _framed_by(hub_origin, start_response):
@@ -2393,42 +2381,34 @@ def hub_proxy_frame_headers(hub_origin):
     X-Frame-Options dropped, ``frame-ancestors <hub origin>`` added
     (BlackDiamondHub broker/proxy.py DROP_RESPONSE and response_headers),
     so the hub shell on another origin can frame the app."""
-    _OneAtATime.hub_origin = hub_origin
+    _LiveServerHooks.hub_origin = hub_origin
     try:
         yield
     finally:
-        _OneAtATime.hub_origin = None
+        _LiveServerHooks.hub_origin = None
 
 
-class _OneAtATimeServer(ThreadedWSGIServer):
+class _LiveServerHooksServer(ThreadedWSGIServer):
     def set_app(self, application):
-        super().set_app(_OneAtATime(application))
+        super().set_app(_LiveServerHooks(application))
 
 
-class _OneAtATimeServerThread(LiveServerThread):
-    server_class = _OneAtATimeServer
+class _LiveServerHooksThread(LiveServerThread):
+    server_class = _LiveServerHooksServer
 
 
 class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
     """The live server, with the app's websockets (see :class:`WebsocketFront`).
 
-    Requests and the websockets' database calls take turns on the shared
-    in-memory connection (see :class:`_OneAtATime`).
+    Live-server tests are tagged selenium and run on Postgres (bdh-sdk#102),
+    where each request thread has its own database connection, so requests
+    may overlap the way they do on a hub.
     """
-    server_thread_class = _OneAtATimeServerThread
+
+    server_thread_class = _LiveServerHooksThread
 
     @classmethod
     def setUpClass(cls):
-        from asgiref.sync import SyncToAsync
-        from channels.db import DatabaseSyncToAsync
-
-        for kind in (SyncToAsync, DatabaseSyncToAsync):
-            def one_at_a_time(self, *args, _real=kind.thread_handler, **kwargs):
-                with _LIVE_DB:
-                    return _real(self, *args, **kwargs)
-            patcher = patch.object(kind, "thread_handler", one_at_a_time)
-            patcher.start()
-            cls.addClassCleanup(patcher.stop)
         super().setUpClass()
         cls.ws_front = WebsocketFront(cls.server_thread.port, cls.server_thread.connections_override)
         cls.addClassCleanup(cls.ws_front.stop)
@@ -2438,11 +2418,15 @@ class WebsocketLiveServerTestCase(StaticLiveServerTestCase):
         return f"http://{cls.host}:{cls.ws_front.port}"
 
 
+@tag('selenium')
 @override_settings(**protect_settings([]))
 class LiveServerOverlapTests(WebsocketLiveServerTestCase):
     """The class of the talk and unlock flakes: pages whose requests overlap
     (the hub's display heartbeat and load reports, the page's own diag
-    beacons) must keep their session, so their next POST passes CSRF."""
+    beacons) must keep their session, so their next POST passes CSRF.
+
+    Tagged selenium so it runs on Postgres with real overlapping requests;
+    on in-memory SQLite they share one connection (bdh-sdk#102)."""
 
     def test_overlapping_page_loads_keep_their_session(self):
         import re
@@ -3070,8 +3054,39 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             self.addCleanup(self.driver.execute_cdp_cmd,
                             'Page.removeScriptToEvaluateOnNewDocument', script)
 
+    # Chromium sets document.fullscreenElement before it fires
+    # fullscreenchange (next animation frame), and the page applies sound,
+    # talk and stream state in its fullscreenchange handlers. Waiting on
+    # fullscreenElement alone can act or assert before they ran (#116).
+    # This listener is added after the page's, so it runs after them.
+    FS_WATCH = """
+        if (!window.__fsHandled) {
+            window.__fsHandled = {n: 0, el: null};
+            document.addEventListener('fullscreenchange', () => {
+                window.__fsHandled.n++;
+                window.__fsHandled.el = document.fullscreenElement;
+            });
+        }
+        return window.__fsHandled.n;
+    """
+
+    def _watch_fullscreen(self):
+        """Start counting handled fullscreenchanges; returns the count so far."""
+        return self.driver.execute_script(self.FS_WATCH)
+
+    def _wait_fullscreen_handled(self, since, element, timeout=3):
+        """Wait until the page has handled a fullscreenchange after `since`
+        that left `element` (None: nothing) in fullscreen."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        WebDriverWait(self.driver, timeout).until(lambda d: d.execute_script(
+            "const h = window.__fsHandled;"
+            "return h.n > arguments[1] && h.el === arguments[0]"
+            " && document.fullscreenElement === arguments[0];", element, since))
+
     def _open_talk_page(self, bridge=True, mic_only=False):
-        """Camera page in fullscreen on the door1 camera."""
+        """Camera page in fullscreen on the door1 camera, once the page has
+        handled entering it."""
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
 
@@ -3079,13 +3094,29 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.driver.get(f'{self.live_server_url}/cameras/')
         card = WebDriverWait(self.driver, 10).until(
             lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="door1"]'))
+        seen = self._watch_fullscreen()
         card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
         try:
             WebDriverWait(self.driver, 3).until(
                 lambda d: d.execute_script("return document.fullscreenElement === arguments[0]", card))
         except Exception:
             self.skipTest('Browser did not enter fullscreen')
+        self._wait_fullscreen_handled(seen, card)
         return card
+
+    def _wait_talk_started(self):
+        """Wait for the first bridge call and check it started talk.
+
+        A failed talk-prepare POST also reaches the bridge, as a lone
+        ['stop'] from talkFailed; waiting for "any call" took that for a
+        start and failed later on a missing second call (#116)."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        WebDriverWait(self.driver, 5).until(
+            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
+        self.assertEqual(self.driver.execute_script("return window.__talkCalls"),
+                         [['start', 'tk1', self._page_port()]],
+                         'talk never started (the prepare POST failed?)')
 
     def _page_port(self):
         """Talk goes to the page's own port (the app relays it to go2rtc)."""
@@ -3120,10 +3151,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertTrue(self._shown(card, '.cam-talk'))
 
         card.find_element(By.CSS_SELECTOR, '.cam-talk').click()
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
-        self.assertEqual(self.driver.execute_script("return window.__talkCalls"),
-                         [['start', 'tk1', self._page_port()]])
+        self._wait_talk_started()
         self.assertEqual(spk.get_attribute('aria-pressed'), 'true')
         self.assertEqual(card.get_attribute('data-talk'), 'connecting')
 
@@ -3143,12 +3171,10 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
 
     def test_talk_error_shows_generic_toast(self):
         from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
 
         card = self._open_talk_page()
         card.find_element(By.CSS_SELECTOR, '.cam-talk').click()
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
+        self._wait_talk_started()
         self.driver.execute_script("bdhTalk.state('error', 'permission denied', 's1')")
         toast = card.find_element(By.CSS_SELECTOR, '.cam-talk-toast')
         self.assertTrue(self._shown(card, '.cam-talk-toast.show'))
@@ -3286,10 +3312,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertGreater(box[1], box[3] - 60)
 
         card.find_element(By.CSS_SELECTOR, '.cam-talk').click()
-        WebDriverWait(self.driver, 5).until(
-            lambda d: d.execute_script("return window.__talkCalls.length > 0"))
-        self.assertEqual(self.driver.execute_script("return window.__talkCalls"),
-                         [['start', 'tk1', self._page_port()]])
+        self._wait_talk_started()
 
         # What MainActivity.talkJs does from the top frame
         self.driver.switch_to.default_content()
@@ -3654,7 +3677,6 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     def test_mic_camera_sound_choice_is_remembered(self):
         """Mic-only cameras open with sound on; muting sticks for that camera."""
         from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
 
         self.driver.get(f'{self.live_server_url}/cameras/')
         self.driver.execute_script("localStorage.clear()")
@@ -3664,12 +3686,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         spk.click()
         self.assertEqual(spk.get_attribute('aria-pressed'), 'false')
 
+        seen = self._watch_fullscreen()
         self.driver.execute_script("document.exitFullscreen()")
-        WebDriverWait(self.driver, 3).until(
-            lambda d: d.execute_script("return document.fullscreenElement === null"))
+        self._wait_fullscreen_handled(seen, None)
+        seen = self._watch_fullscreen()
         card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
-        WebDriverWait(self.driver, 3).until(
-            lambda d: d.execute_script("return document.fullscreenElement === arguments[0]", card))
+        self._wait_fullscreen_handled(seen, card)
         self.assertEqual(spk.get_attribute('aria-pressed'), 'false')
 
     def test_slow_fullscreen_transition_never_shows_grid(self):
