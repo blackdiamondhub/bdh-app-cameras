@@ -3122,14 +3122,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         """Tap the tile and require a NEW high-res connection, opened after
         the tap and still up (a socket the page killed doesn't count)."""
         from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
 
         opened = self._track_sockets()
         seen = self._watch_fullscreen()
         card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
         self._wait_fullscreen_handled(seen, card)
-        WebDriverWait(self.driver, timeout).until(
-            lambda d: d.execute_script("""
+        self._until(timeout, """
                 const [card, since] = arguments;
                 const hi = card.querySelector('video-stream.cam-hi');
                 if (!hi || !hi.dataset.active) return false;
@@ -3138,9 +3136,32 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                 // either transport being up counts as connected.
                 return hi.pcState === WebSocket.OPEN ||
                     (!!hi.ws && hi.ws.readyState === WebSocket.OPEN);
-            """, card, opened),
+            """, (card, opened),
             f'no new high-res connection up within {timeout}s of entering fullscreen '
-            '(safeDisconnect may be broken)')
+            '(safeDisconnect may be broken)', card, opened)
+
+    STREAM_STATE = """
+        const [card, since] = arguments;
+        return {state: card.dataset.state, classes: card.className,
+                opened: window.__ws.opened.slice(since), errors: window.__ws.errors.length,
+                afterExit: window.__afterExit || null,
+                players: [...card.querySelectorAll('video-stream')].map(el => ({
+                    cls: el.className, mode: el.mode, active: !!el.dataset.active,
+                    ws: el.ws ? el.ws.readyState : null, pc: el.pc ? el.pc.connectionState : null,
+                    ready: el.video ? el.video.readyState : null,
+                    t: el.video ? el.video.currentTime : null}))};
+    """
+
+    def _until(self, timeout, script, args, message, card, since):
+        """WebDriverWait on a script; on timeout fail with the card's players,
+        their transports and the sockets opened since `since`."""
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        try:
+            WebDriverWait(self.driver, timeout).until(lambda d: d.execute_script(script, *args))
+        except TimeoutException:
+            self.fail(f'{message}; page: {self.driver.execute_script(self.STREAM_STATE, card, since)}')
 
     # Armed by leaving fullscreen: notes what the grid player had at that
     # moment, then counts frames it presents from a different source, so
@@ -3179,11 +3200,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         WebDriverWait(self.driver, 2).until(
             lambda d: d.execute_script("return !document.querySelector('.cam-card.fs-pending')"),
             'fullscreen cover left on a tile after exit')
-        WebDriverWait(self.driver, timeout).until(
-            lambda d: d.execute_script(
-                "return window.__ws.opened.slice(arguments[0]).includes('test_cam_low')"
-                " && window.__afterExit.frames >= 2", opened),
-            f'grid stream did not reconnect and show new frames within {timeout}s of leaving fullscreen')
+        self._until(
+            timeout,
+            "return window.__ws.opened.slice(arguments[0]).includes('test_cam_low')"
+            " && window.__afterExit.frames >= 2", (opened,),
+            f'grid stream did not reconnect and show new frames within {timeout}s of leaving fullscreen',
+            card, opened)
 
     def _wait_talk_started(self):
         """Wait for the first bridge call and check it started talk.
