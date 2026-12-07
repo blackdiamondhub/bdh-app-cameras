@@ -80,7 +80,7 @@ def get_protect_cameras():
     """Fetch cameras from all configured UniFi Protect sites, with caching.
 
     Returns a list of site dicts:
-        [{'id': '1', 'name': 'Sun Peaks', 'host': ..., 'cameras': [...], 'ok': True}, ...]
+        [{'id': '1', 'uid': '3f9c0a1b2d4e5f60', 'name': 'Sun Peaks', 'host': ..., 'cameras': [...], 'ok': True}, ...]
 
     ``ok`` is False when the site couldn't be reached. Each camera dict has:
     name, camera_id, stream_name, rtsp_url, is_ptz, ptz_presets, is_doorbell
@@ -110,6 +110,7 @@ def get_protect_cameras():
             logger.debug("Camera cache HIT for %s", host)
             result_map[i] = {
                 'id': site.get('id'),
+                'uid': site.get('uid', ''),
                 'name': site.get('name', host),
                 'host': host,
                 'cameras': cached,
@@ -216,6 +217,7 @@ def _await_refresh(gen, arrived, deadline, to_fetch, result_map):
         cameras = (got.get(host) or (django_cache.get(f'{CACHE_KEY_PREFIX}{host}'), False))[0]
         result_map[i] = {
             'id': site.get('id'),
+            'uid': site.get('uid', ''),
             'name': site.get('name', host),
             'host': host,
             'cameras': cameras or [],

@@ -2080,19 +2080,21 @@ class MultiSiteTabTests(TestCase):
     @patch("cameras.views._register_streams_with_go2rtc")
     @patch("cameras.views.get_protect_cameras")
     def test_tabs_carry_an_unambiguous_site_key(self, mock_cameras, mock_register):
-        """The page remembers the tab by the NVR's id (#128), not a slug of its
-        name: "Sun Peaks" and "Sun-Peaks" (both allowed) get different keys."""
+        """The page remembers the tab by the NVR's uid (#128): not a slug of
+        its name ("Sun Peaks" and "Sun-Peaks" are both allowed), not its id (a
+        slot a re-added NVR gets again). A site without one isn't remembered."""
         mock_cameras.return_value = [
-            {'id': '1', 'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
-            {'id': '2', 'name': 'Sun-Peaks', 'host': '192.168.1.26', 'cameras': []},
-            {'name': 'No Id', 'host': '192.168.1.27', 'cameras': []},
+            {'id': '1', 'uid': 'a1', 'name': 'Sun Peaks', 'host': '192.168.10.1', 'cameras': []},
+            {'id': '2', 'uid': 'b2', 'name': 'Sun-Peaks', 'host': '192.168.1.26', 'cameras': []},
+            {'id': '3', 'name': 'No Uid', 'host': '192.168.1.27', 'cameras': []},
         ]
         response = self.client.get("/cameras/")
         content = response.content.decode()
-        self.assertEqual(response.context['site_keys'], ['nvr:1', 'nvr:2', 'name:No Id'])
-        self.assertIn('data-site="0" data-site-name="Sun Peaks" data-site-key="nvr:1"', content)
-        self.assertIn('data-site="1" data-site-name="Sun-Peaks" data-site-key="nvr:2"', content)
-        self.assertIn('<script id="cam-site-keys" type="application/json">["nvr:1", "nvr:2", "name:No Id"]</script>',
+        self.assertEqual(response.context['site_keys'], ['site:a1', 'site:b2', ''])
+        self.assertIn('data-site="0" data-site-name="Sun Peaks" data-site-key="site:a1"', content)
+        self.assertIn('data-site="1" data-site-name="Sun-Peaks" data-site-key="site:b2"', content)
+        self.assertIn('data-site="2" data-site-name="No Uid" data-site-key=""', content)
+        self.assertIn('<script id="cam-site-keys" type="application/json">["site:a1", "site:b2", ""]</script>',
                       content)
         self.assertNotIn("document.cookie", content)
 
@@ -2636,8 +2638,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     SHELL_SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups'
 
     @staticmethod
-    def _site(nvr_id, name, cameras=()):
-        return {'id': nvr_id, 'name': name, 'host': f'192.168.{nvr_id}.1',
+    def _site(nvr_id, name, cameras=(), uid=None):
+        return {'id': nvr_id, 'uid': uid or f'uid{nvr_id}', 'name': name, 'host': f'192.168.{nvr_id}.1',
                 'cameras': [{'name': f'{name} cam', 'stream_name': 'test_cam', 'camera_id': ''} for _ in cameras]}
 
     @contextlib.contextmanager
@@ -2846,7 +2848,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
 
     def test_stored_site_is_matched_exactly_and_ignored_when_gone(self):
         """Names that slug alike ("Sun Peaks", "Sun-Peaks") reopen the right
-        tab; a stored site that is unknown or was removed opens the default."""
+        tab; a stored site that is unknown, was removed, or was removed and
+        another added in its slot (same NVR id, new uid) opens the default."""
         page = f'{self.live_server_url}/cameras/'
         sites = [self._site('1', 'Sun Peaks'), self._site('2', 'Sun-Peaks')]
         with self._serving_sites(sites):
@@ -2855,12 +2858,17 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             self.driver.refresh()
             self._assert_tab('1', 'Sun-Peaks, not the first site with its slug')
 
-            self.driver.execute_script("localStorage.setItem('cameras.site', 'nvr:9')")
+            self.driver.execute_script("localStorage.setItem('cameras.site', 'site:gone')")
             self.driver.refresh()
             self._assert_tab('0', 'an unknown stored site')
 
             self._tap_tab(1)
-            sites[1:] = [self._site('3', 'Mercer Island')]  # Sun-Peaks removed
+            sites[1:] = [self._site('2', 'Lodge', uid='uid2-readded')]  # removed, another added in slot 2
+            self.driver.refresh()
+            self._assert_tab('0', 'the stored site was removed and its slot reused')
+
+            self._tap_tab(1)
+            sites[1:] = [self._site('3', 'Mercer Island')]  # removed
             self.driver.refresh()
             self._assert_tab('0', 'the stored site was removed')
             self._tap_tab(1)
@@ -5739,8 +5747,10 @@ class BrokerTests(TestCase):
         config.forget_sites()
         self.addCleanup(config.forget_sites)
         with patch.object(config, "protect_sites", _real_protect_sites):
-            self.assertEqual(config.protect_sites(), [
-                {"id": "2", "host": "10.0.0.2", "api_key": "k", "name": "Shop",
+            sites = config.protect_sites()
+            uids = [n["uid"] for n in self.broker.state[("cameras", "nvrs")]]
+            self.assertEqual(sites, [
+                {"id": "2", "uid": uids[0], "host": "10.0.0.2", "api_key": "k", "name": "Shop",
                  "username": "viewer", "password": "pw",
                  "access_host": "", "access_token": "", "access_pin": "", "door_map": {}}])
             self.assertEqual([n["id"] for n in config.nvrs()], ["2", "3"])
@@ -5798,6 +5808,50 @@ class BrokerTests(TestCase):
         self.assertEqual(resp.json()["nvrs"], [])
         self.assertNotIn(("cameras", "protect_api_key_1"), self.broker.secrets)
         self.assertEqual(self._post("remove", {"id": "1"}).status_code, 404)
+
+    def test_saved_nvrs_get_a_uid_once(self):
+        """NVRs saved before the uid get one on the first read, stored, and
+        the same one ever after."""
+        from . import config
+        self.broker.state[("cameras", "nvrs")] = [
+            {"id": "1", "host": "10.0.0.1", "name": "Home", "username": ""},
+            {"id": "2", "host": "10.0.0.2", "name": "Cabin", "username": "", "uid": "kept"}]
+        first = [n["uid"] for n in config.nvrs()]
+        self.assertRegex(first[0], r"^[0-9a-f]{16}$")
+        self.assertEqual(first[1], "kept")
+        self.assertEqual([n["uid"] for n in self.broker.state[("cameras", "nvrs")]], first)
+        writes = len(self.broker.ops("state.set"))
+        self.assertEqual([n["uid"] for n in config.nvrs()], first)
+        self.assertEqual(len(self.broker.ops("state.set")), writes, "filled once, not on every read")
+
+    def test_a_re_added_nvr_is_a_new_site_on_the_cameras_page(self):
+        """The class of the #128 review's slot bug: an NVR removed and another
+        added gets the same id (the slot), but never the same uid, so the
+        Cameras page's remembered tab can't follow the slot to it. Editing
+        an NVR keeps its uid."""
+        from . import config
+        self._nvr_admin()
+
+        def page_keys():
+            with patch("cameras.views.get_protect_cameras",
+                       side_effect=lambda: [{**s, "cameras": []} for s in config.protect_sites()]), \
+                    patch("cameras.views._register_streams_with_go2rtc"):
+                return self.client.get("/cameras/").context["site_keys"]
+
+        self._post("save", {"name": "Home", "host": "10.0.0.1", "api_key": "k1"})
+        self._post("save", {"name": "Cabin", "host": "10.0.0.2", "api_key": "k2"})
+        home, cabin = page_keys()
+        self.assertRegex(cabin, r"^site:[0-9a-f]{16}$")
+
+        self._post("save", {"id": "2", "name": "The Cabin", "host": "10.0.0.3"})
+        self.assertEqual(page_keys(), [home, cabin], "an edit (name, host) keeps the key")
+
+        self._post("remove", {"id": "2"})
+        self._post("save", {"name": "Lodge", "host": "10.0.0.4", "api_key": "k3"})
+        self.assertEqual([n["id"] for n in config.nvrs()], ["1", "2"], "the slot is reused")
+        keys = page_keys()
+        self.assertEqual(keys[0], home)
+        self.assertNotIn(keys[1], (home, cabin, ""))
 
     def test_nvr_save_rejects(self):
         self._nvr_admin()

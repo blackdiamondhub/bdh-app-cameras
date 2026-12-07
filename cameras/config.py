@@ -1,5 +1,6 @@
 """Camera app settings: the go2rtc server and the UniFi Protect sites."""
 import os
+import secrets as secrets_module
 import threading
 import time
 
@@ -48,26 +49,52 @@ def clean_door_map(raw):
     return out
 
 
+_uid_lock = threading.Lock()
+
+
+def new_uid():
+    return secrets_module.token_hex(8)
+
+
+def _has_uid(n):
+    return isinstance(n.get("uid"), str) and bool(n["uid"])
+
+
 def nvrs():
     """The UniFi Protect consoles (NVRs) set up on the NVRs settings page.
 
-    A list of ``{id, name, host, username}`` plus the optional door unlock
-    settings ``access_host``, ``access_pin`` and ``door_map``; the API key,
-    password and Access token are secrets.
+    A list of ``{id, uid, name, host, username}`` plus the optional door
+    unlock settings ``access_host``, ``access_pin`` and ``door_map``; the API
+    key, password and Access token are secrets.
+
+    ``id`` is a slot (removing an NVR frees it for the next one added);
+    ``uid`` is random, given once and never reused, for what must not follow
+    a slot to another NVR (the Cameras page's remembered tab, #128). NVRs
+    saved before it get theirs on the first read.
     """
     from . import state
 
     raw = state.get(NVRS_KEY) or []
+    if isinstance(raw, list) and not all(_has_uid(n) for n in raw if isinstance(n, dict)):
+        with _uid_lock:
+            raw = state.get(NVRS_KEY) or []  # again, under the lock: one fill
+            if not all(_has_uid(n) for n in raw if isinstance(n, dict)):
+                raw = [{**n, "uid": new_uid()} if isinstance(n, dict) and not _has_uid(n) else n
+                       for n in raw]
+                state.set(NVRS_KEY, raw)
     return [n for n in raw if isinstance(n, dict) and n.get("id") and n.get("host")]
 
 
 def save_nvrs(items):
-    """Store the NVR list (secrets are set separately) and drop the cached sites."""
+    """Store the NVR list (secrets are set separately) and drop the cached sites.
+
+    Each keeps its ``uid``; one without (a new NVR) gets a new one."""
     from . import state
 
     rows = []
     for n in items:
-        row = {"id": n["id"], "name": n["name"], "host": n["host"], "username": n.get("username", "")}
+        row = {"id": n["id"], "uid": n["uid"] if _has_uid(n) else new_uid(),
+               "name": n["name"], "host": n["host"], "username": n.get("username", "")}
         if n.get("access_host"):
             row["access_host"] = n["access_host"]
             row["access_pin"] = n.get("access_pin", "")
@@ -109,6 +136,7 @@ def protect_sites():
             continue
         sites.append({
             "id": n["id"],
+            "uid": n.get("uid", ""),
             "host": n["host"],
             "api_key": api_key,
             "name": n.get("name") or n["host"],

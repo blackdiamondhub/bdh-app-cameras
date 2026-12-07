@@ -547,9 +547,10 @@ def camera_feed_view(request):
             streams, hero = _with_hero(streams)
             sites.append({
                 'name': site['name'],
-                # What the page remembers the tab by (#128): the NVR's id, which
-                # names can't collide on ("Sun Peaks" and "Sun-Peaks" share a slug).
-                'key': f"nvr:{site['id']}" if site.get('id') is not None else f"name:{site['name']}",
+                # What the page remembers the tab by (#128): the NVR's uid, given
+                # once and never reused. Not its id (a slot a re-added NVR gets
+                # again), host or name (editable). Without one: not remembered.
+                'key': f"site:{site['uid']}" if site.get('uid') else '',
                 'streams': streams,
                 'hero': hero,
             })
@@ -1497,7 +1498,8 @@ def nvr_save(request):
         secrets.set(config.password_secret(nvr_id), password, app="cameras")
     elif not username and has_password:
         secrets.delete(config.password_secret(nvr_id), app="cameras")
-    entry = {"id": nvr_id, "name": name, "host": host, "username": username, **access}
+    entry = {"id": nvr_id, "uid": existing.get("uid", "") if existing else "",
+             "name": name, "host": host, "username": username, **access}
     if existing:
         items = [entry if n["id"] == nvr_id else n for n in items]
     else:

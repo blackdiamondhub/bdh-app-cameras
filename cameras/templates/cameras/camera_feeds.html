@@ -568,7 +568,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 {% if sites|length > 1 %}
 {{ site_keys|json_script:"cam-site-keys" }}
 <script>
-    // The site tab picked last on this device (#128), by NVR id, kept in the
+    // The site tab picked last on this device (#128), by NVR uid, kept in the
     // app origin's localStorage. Not a cookie: the hub's app proxy forwards
     // only the app's own session/CSRF cookies. ?site= in the URL still wins.
     // Decided before the tabs parse; if it isn't the server's tab, the tabs
@@ -578,7 +578,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         try {
             if (new URLSearchParams(location.search).has('site')) return -1;
             const keys = JSON.parse(document.getElementById('cam-site-keys').textContent);
-            const i = keys.indexOf(localStorage.getItem(SITE_KEY));
+            const saved = localStorage.getItem(SITE_KEY);
+            const i = saved ? keys.indexOf(saved) : -1;
             if (i < 0 || i === {{ active_site }}) return -1;
             document.documentElement.classList.add('cam-site-pending');
             return i;
@@ -1554,7 +1555,10 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             const siteIdx = tab.dataset.site;
 
             // Remember the tab on this device, so any reload reopens it (#128).
-            try { localStorage.setItem(SITE_KEY, tab.dataset.siteKey); } catch (e) {}
+            try {
+                if (tab.dataset.siteKey) localStorage.setItem(SITE_KEY, tab.dataset.siteKey);
+                else localStorage.removeItem(SITE_KEY);
+            } catch (e) {}
 
             // Stop streams on the currently active panel
             const oldPanel = document.querySelector('.site-panel.active');
