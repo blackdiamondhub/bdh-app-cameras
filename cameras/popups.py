@@ -321,14 +321,15 @@ def _targets():
 
 def start():
     """Subscribe to every trigger's event topic. If the settings can't be read
-    yet (the hub is still starting), keep trying in the background."""
+    yet (the hub is still starting), keep trying in the background. Never
+    raises: the first attempt goes through the same guard as the retries."""
     global _started, _generation
     with _lock:
         _started = True
         _generation += 1
         generation = _generation
-        if _subscribe(first=True):
-            return
+    if _guarded_attempt(generation, first=True):
+        return
     threading.Thread(target=_retry, args=(generation,), name="cameras-popups-retry", daemon=True).start()
 
 
@@ -343,24 +344,26 @@ def _retry(generation):
         wait = min(wait * 2, RETRY_MAX)
 
 
-def _guarded_attempt(generation):
-    """One attempt that can never end the retry thread. Anything it raises (the hub restarting
-    under a subscribe, say) is logged by type, never its text, and the next attempt runs after the
-    usual backoff; a dead thread would leave pop-ups off until a settings save or app restart."""
+def _guarded_attempt(generation, first=False):
+    """One attempt that can never raise, so neither :func:`start` (or a settings save's
+    :func:`reload`) nor the retry thread can be ended by it. Anything it raises is logged by type,
+    never its text, and the next attempt runs after the usual backoff; a dead thread would leave
+    pop-ups off until a settings save or app restart."""
     try:
-        return _attempt(generation)
+        return _attempt(generation, first)
     except Exception as exc:  # noqa: BLE001 - keep retrying; never log upstream text
-        logger.warning("Pop-ups: subscribing failed (%s); retrying", type(exc).__name__)
+        (logger.error if first else logger.warning)(
+            "Pop-ups: subscribing failed (%s); retrying", type(exc).__name__)
         return False
 
 
-def _attempt(generation):
+def _attempt(generation, first=False):
     """Subscribe once; True when there's nothing left to retry (subscribed, stopped or reloaded)."""
     try:
         with _lock:
             if generation != _generation or not _started:
                 return True  # stopped or reloaded meanwhile
-            return _subscribe()
+            return _subscribe(first)
     finally:
         _close_connections()  # never turns a done attempt into a retry (that would subscribe twice)
 
@@ -373,7 +376,13 @@ def _close_connections():
 
 
 def _subscribe(first=False):
-    """Subscribe to the current triggers; False if the settings couldn't be read."""
+    """Subscribe to the current triggers; False (retry) only if the settings couldn't be read.
+
+    Reading the settings is the call that goes to the hub, so it's what a restarting hub breaks
+    and what is retried. ``events.subscribe`` only registers the handler in this process (the SDK
+    keeps the hub's subscription up to date itself, retrying as needed), so a trigger it refuses
+    is skipped and logged, never retried: retrying wouldn't help, and it would risk a second
+    handler for the triggers already registered."""
     try:
         targets = _targets()
     except Exception as err:  # noqa: BLE001 - the hub may be starting; never log upstream text
@@ -389,22 +398,13 @@ def _subscribe(first=False):
     except ImportError:
         logger.warning("bdh_sdk.events not available; no event pop-ups")
         return True
-    added = []
     for pattern, kwargs in targets:
         try:
-            added.append(events.subscribe(pattern, lambda e, kw=kwargs: handle(e, **kw)))
+            _subscriptions.append(events.subscribe(pattern, lambda e, kw=kwargs: handle(e, **kw)))
         except ValueError as err:
             logger.warning("Pop-ups: %s", err)
-        except Exception as err:  # noqa: BLE001 - e.g. the hub restarting; never log upstream text
-            # Undo this pass so the retry starts clean (no topic subscribed twice).
-            for sub in added:
-                try:
-                    sub.cancel()
-                except Exception:  # noqa: BLE001
-                    pass
-            logger.warning("Pop-ups: subscribing failed (%s); retrying", type(err).__name__)
-            return False
-    _subscriptions.extend(added)
+        except Exception as err:  # noqa: BLE001 - a local registration bug; never log upstream text
+            logger.error("Pop-ups: a trigger couldn't be registered (%s); skipped", type(err).__name__)
     logger.info("Camera pop-ups for %d event topic(s)", len(_subscriptions))
     return True
 
