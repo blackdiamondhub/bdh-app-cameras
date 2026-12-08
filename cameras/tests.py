@@ -8275,3 +8275,145 @@ class NoRealNetworkTests(SimpleTestCase):
         with self.assertRaises(requests.ConnectionError):
             requests.get("https://10.0.0.5/proxy/protect/integration/v1/cameras", timeout=15)
         self.assertLess(time.monotonic() - t0, 1)
+
+
+class PopupRetrySurvivesEveryFailureTests(unittest.TestCase):
+    """A retry attempt that raises, at any step, never ends the retry thread: pop-ups come back.
+
+    ``_retry`` had a try/finally with no except, so anything but the settings read failing (for
+    example ``events.subscribe`` raising ``BrokerError`` while the hub restarts) ended the thread
+    and pop-ups stayed off until the next settings save or app restart.
+    """
+
+    FAILS = 3  # attempts that fail before the step recovers
+    PATTERN = "ha/state/binary_sensor.front_door"
+    CONFIG = {"enabled": True,
+              "cameras": {"cam1": {"kinds": [], "triggers": [{"entity_id": "binary_sensor.front_door"}]}}}
+
+    @staticmethod
+    def _broker_down(*args, **kwargs):
+        from bdh_sdk.rpc import BrokerError
+        raise BrokerError("broker connection failed after connecting: RemoteDisconnected", "unavailable",
+                          maybe_sent=True)
+
+    @staticmethod
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    def _steps(self):
+        from bdh_sdk import events
+        from . import state
+        # Every call in one attempt, including the ones outside _subscribe's own try blocks.
+        return (
+            ("settings read (broker down)", state, "get", self._broker_down),
+            ("targets", popups_mod, "_targets", self._boom),
+            ("subscribe (broker down)", events, "subscribe", self._broker_down),
+            ("subscribe pass", popups_mod, "_subscribe", self._boom),
+            ("close connections", popups_mod, "close_old_connections", self._boom),
+        )
+
+    def setUp(self):
+        from bdh_sdk import events
+        events.reset()
+        self.addCleanup(events.reset)
+        self.addCleanup(popups_mod.stop)
+
+    def _run_retry(self, failing, loop_body=None):
+        """Run popups._retry in a thread; each failing step fails the first FAILS attempts, then works.
+        Returns (attempts, uncaught errors)."""
+        import threading
+        import types
+        from bdh_sdk import events
+        from . import state
+
+        events.reset()
+        popups_mod.stop()
+        with popups_mod._lock:
+            popups_mod._started = True
+            popups_mod._generation += 1
+            generation = popups_mod._generation
+        sleeps, died, self.reached = [], [], {}
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > 10:  # a runaway retry: end it so the test fails rather than hangs
+                popups_mod._started = False
+
+        def failing_until_recovered(label, fn, real):
+            def run(*args, **kwargs):
+                self.reached[label] = self.reached.get(label, 0) + 1
+                return fn(*args, **kwargs) if len(sleeps) <= self.FAILS else real(*args, **kwargs)
+            return run
+
+        real_get = state.get
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(popups_mod, "time", types.SimpleNamespace(sleep=sleep)))
+            stack.enter_context(patch.object(
+                state, "get", lambda key, *a, **k: self.CONFIG if key == popups_mod.STATE_KEY else real_get(key, *a, **k)))
+            stack.enter_context(patch.object(threading, "excepthook", lambda a: died.append(a.exc_type)))
+            if loop_body is not None:
+                stack.enter_context(patch.object(popups_mod, "_guarded_attempt", loop_body))
+            for label, owner, name, fn in failing:
+                stack.enter_context(patch.object(owner, name, failing_until_recovered(label, fn, getattr(owner, name))))
+            t = threading.Thread(target=popups_mod._retry, args=(generation,), daemon=True)
+            t.start()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "the retry never ended")
+        self.sleeps = sleeps
+        return len(sleeps), died
+
+    def test_every_step_that_raises_leaves_the_retry_running_until_pop_ups_are_back(self):
+        from bdh_sdk import events
+        for step in self._steps():
+            label = step[0]
+            with self.subTest(step=label):
+                attempts, died = self._run_retry([step])
+                self.assertEqual(died, [], f"{label}: the retry thread died")
+                self.assertEqual(events.patterns().count(self.PATTERN), 1, f"{label}: pop-ups not back once")
+                self.assertEqual(len(popups_mod._subscriptions), 1, f"{label}: subscribed twice")
+                if label == "close connections":  # runs after a successful subscribe: nothing to retry
+                    self.assertEqual((attempts, self.reached.get(label)), (1, 1))
+                else:
+                    self.assertEqual(attempts, self.FAILS + 1, f"{label}: the next attempt didn't run")
+                    self.assertGreaterEqual(self.reached.get(label, 0), self.FAILS, f"{label}: never ran")
+
+    def test_every_step_raising_at_once_still_retries_with_backoff(self):
+        from bdh_sdk import events
+        attempts, died = self._run_retry(list(self._steps()))
+        self.assertEqual((attempts, died), (self.FAILS + 1, []))
+        self.assertEqual(events.patterns().count(self.PATTERN), 1)
+        # Never a tight loop: the usual backoff, doubling.
+        self.assertEqual(self.sleeps, [popups_mod.RETRY_FIRST * 2 ** i for i in range(self.FAILS + 1)])
+
+    def test_a_subscribe_failing_part_way_leaves_nothing_half_subscribed(self):
+        from bdh_sdk import events
+        two = {"enabled": True, "cameras": {"cam1": {"kinds": [], "triggers": [
+            {"entity_id": "binary_sensor.front_door"}, {"entity_id": "binary_sensor.back_door"}]}}}
+        real, calls = events.subscribe, []
+
+        def subscribe(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                self._broker_down()
+            return real(*args, **kwargs)
+
+        with patch.object(self, "CONFIG", two), patch.object(events, "subscribe", subscribe):
+            attempts, died = self._run_retry([])
+        self.assertEqual((attempts, died), (2, []))
+        self.assertEqual(sorted(events.patterns()),
+                         ["ha/state/binary_sensor.back_door", "ha/state/binary_sensor.front_door"])
+        self.assertEqual(len(popups_mod._subscriptions), 2)
+
+    def test_negative_control_an_unguarded_retry_dies(self):
+        from bdh_sdk.rpc import BrokerError
+        step = ("subscribe pass", popups_mod, "_subscribe", self._broker_down)
+        attempts, died = self._run_retry([step], loop_body=popups_mod._attempt)
+        self.assertEqual((attempts, died), (1, [BrokerError]))
+
+    def test_the_failure_is_logged_by_type_only(self):
+        step = ("subscribe (broker down)",) + self._steps()[2][1:]
+        with self.assertLogs("cameras.popups", level="WARNING") as logs:
+            self._run_retry([step])
+        text = "\n".join(logs.output)
+        self.assertIn("BrokerError", text)
+        self.assertNotIn("RemoteDisconnected", text)
