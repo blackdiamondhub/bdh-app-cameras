@@ -274,7 +274,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         padding: 12px 14px 14px; border-radius: 16px; box-sizing: border-box;
         background: rgba(10,18,28,.84); border: 1px solid rgba(255,255,255,.12);
     }
-    .cam-card:fullscreen .ptz-head { display: block; margin: 0 2px 10px; font-size: 20px; font-weight: 600; color: #c3d0e0; }
+    .cam-card:fullscreen .ptz-head { display: flex; margin: 0 2px 10px; font-size: 20px; font-weight: 600; color: #c3d0e0; }
     .cam-card:fullscreen .ptz-list { justify-content: flex-start; gap: 10px; }
     .cam-card:fullscreen .ptz-btn {
         width: 184px; max-width: none; height: auto; padding: 6px; border-radius: 12px;
@@ -294,6 +294,36 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     }
     .cam-card:fullscreen .ptz-btn[aria-pressed="true"] .ptz-glyph { color: #ffc35c; }
 
+    /* Hide/show, only where the row covers the video: the hero tile and fullscreen
+       (not portrait phones, whose cards sit below the picture). Hidden by default:
+       one "Views" pill; shown: the row with a chevron that hides it again. */
+    .ptz-toggle { display: none; }
+    .ptz-views {
+        height: 48px; padding: 0 18px; gap: 10px; align-items: center; box-sizing: border-box;
+        border-radius: 14px; background: rgba(10,18,28,.82); border: 1px solid rgba(255,255,255,.12);
+        color: #eef3fa; font: inherit; font-size: 18px; font-weight: 600; cursor: pointer;
+    }
+    .ptz-views i { color: #c3d0e0; }
+    .ptz-hide {
+        width: 48px; height: 48px; flex: none; padding: 0; align-items: center; justify-content: center;
+        border: 0; border-radius: 999px; background: none; color: #c3d0e0; font-size: 20px; cursor: pointer;
+    }
+    .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="hidden"] .ptz-body { display: none; }
+    .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="hidden"] .ptz-views { display: inline-flex; }
+    .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="shown"] .ptz-hide-row { display: inline-flex; }
+    .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="shown"] .ptz-btn:not(.spinning) .ptz-glyph { display: none; }
+    .cam-card:fullscreen .ptz-head { align-items: center; justify-content: space-between; gap: 12px; }
+    .ptz-hide-head { margin: -12px -8px -12px 0; }
+    @media not all and (max-width: 600px) and (orientation: portrait) {
+        .cam-card:fullscreen .ptz-controls[data-ptz-state="hidden"] { background: none; border: 0; padding: 0; }
+        .cam-card:fullscreen .ptz-controls[data-ptz-state="hidden"] .ptz-body { display: none; }
+        .cam-card:fullscreen .ptz-controls[data-ptz-state="hidden"] .ptz-views { display: inline-flex; height: 56px; padding: 0 22px; font-size: 20px; }
+        .cam-card:fullscreen .ptz-controls[data-ptz-state="shown"] .ptz-hide-head { display: inline-flex; }
+    }
+    @keyframes ptz-fade { from { opacity: 0; } }
+    .ptz-body, .ptz-views { animation: ptz-fade .15s ease-out; }
+    @media (prefers-reduced-motion: reduce) { .ptz-body, .ptz-views { animation: none; } }
+
     /* Phones: chips in the page flow under the tile; the tile's own copy only in fullscreen. */
     .ptz-flow { padding: 0 2px; }
     .ptz-flow .ptz-list { justify-content: flex-start; }
@@ -307,6 +337,18 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         .cam-card:fullscreen .ptz-list { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
         .cam-card:fullscreen .ptz-btn { width: auto; min-width: 0; }
         .cam-card.has-ptz:fullscreen .cam-label { top: 84px; bottom: auto; left: 16px; font-size: 16px; }
+    }
+    /* Phones in landscape: too short for picture cards over the video, so one row of
+       name cards right of the camera name, and the arrows lifted clear of it. */
+    @media (orientation: landscape) and (max-height: 500px) {
+        .cam-card:fullscreen .ptz-controls { left: auto; right: 24px; max-width: calc(100% - 200px); padding: 8px 12px 10px; }
+        .cam-card:fullscreen .ptz-head { font-size: 15px; margin-bottom: 6px; }
+        .cam-card:fullscreen .ptz-list { flex-wrap: nowrap; gap: 8px; }
+        .cam-card:fullscreen .ptz-btn { width: auto; flex: 1 1 0; min-width: 0; max-width: 184px; min-height: 48px; justify-content: center; }
+        .cam-card:fullscreen .ptz-btn .ptz-pic { display: none; }
+        .cam-card:fullscreen .ptz-name { padding: 4px 6px; }
+        .cam-card.has-ptz:fullscreen .cam-fs-prev,
+        .cam-card.has-ptz:fullscreen .cam-fs-next { top: 25%; }
     }
     /* Portrait phones: the letterboxed picture would sit behind the preset cards,
        so lift it into the space above them and keep the camera arrows on it. */
@@ -1823,6 +1865,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         const SPIN_MS = 250;
         const PIC_MIN_PX = 160;
         const FAILED = "Couldn't move the camera. Try again.";
+        const KEY = 'cameras.ptzPresets.';
         const state = {};
         const groups = id => [...document.querySelectorAll('.ptz-controls')].filter(g => g.dataset.cameraId === id);
         const homeOf = id => {
@@ -1846,10 +1889,36 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         }
         document.querySelectorAll('.ptz-controls').forEach(g => {
             const id = g.dataset.cameraId;
+            g.dataset.ptzState = stored(id);
             if (state[id]) return;
             state[id] = {active: null, timer: 0, seq: 0};
             highlight(id, homeOf(id));
         });
+        // Hide/show (drawn only where the row covers the video; see the CSS). One
+        // state per camera for the tile and fullscreen, kept across reloads.
+        function stored(id) {
+            try { return localStorage.getItem(KEY + id) === 'shown' ? 'shown' : 'hidden'; } catch (e) { return 'hidden'; }
+        }
+        function setState(id, st, from) {
+            groups(id).forEach(g => { g.dataset.ptzState = st; });
+            try { localStorage.setItem(KEY + id, st); } catch (e) { /* this page only */ }
+            ptzCards.filter(c => c.querySelector(`.ptz-controls[data-camera-id="${CSS.escape(id)}"]`)).forEach(fit);
+            if (!from) return;
+            const g = from.closest('.ptz-controls');
+            const next = [...g.querySelectorAll(st === 'shown' ? '.ptz-hide' : '.ptz-views')]
+                .find(b => b.getClientRects().length);
+            if (next) next.focus({preventScroll: true});
+        }
+        document.querySelectorAll('.ptz-toggle').forEach(b => {
+            b.addEventListener('click', e => {
+                e.stopPropagation();
+                setState(b.closest('.ptz-controls').dataset.cameraId, b.classList.contains('ptz-views') ? 'shown' : 'hidden', b);
+            });
+        });
+        // The wall display starts hidden again after the screensaver.
+        if (window.BDHDisplay && window.bdh && bdh.on) {
+            bdh.on('screensaver', d => { if (d.on !== false) Object.keys(state).forEach(id => setState(id, 'hidden')); });
+        }
         document.querySelectorAll('.ptz-btn').forEach(btn => {
             btn.addEventListener('click', e => {
                 e.stopPropagation();

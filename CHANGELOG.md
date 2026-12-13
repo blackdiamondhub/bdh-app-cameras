@@ -15,6 +15,12 @@
   moving the camera. They're refreshed when Protect's hash changes and revalidated with their ETag
   every refresh, so a re-saved preset shows its new picture within one refresh.
 - Phones show the chips under the tile, wrapping, instead of on the video.
+- On the video (hero tile, fullscreen, phone landscape fullscreen) the presets start hidden behind
+  a "Views" button; a chevron hides them again. The choice is kept per camera in the browser and
+  shared by the tile and fullscreen. On the wall display it goes back to hidden when the
+  screensaver starts (needs the hub to tell apps about the screensaver). Phones in portrait show
+  the presets in flow, with no toggle.
+
 ## 2.8.0b24
 
 - Pop-ups keep trying to subscribe after any error (for example the hub restarting while the

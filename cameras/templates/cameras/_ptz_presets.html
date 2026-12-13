@@ -3,12 +3,23 @@ A PTZ camera's presets. where="card": inside the tile, chips on the hero (and on
 hover), picture cards in fullscreen. where="flow": under the tile on phones.
 Same words for the group label as the fullscreen heading. Pictures load only in
 fullscreen (data-src), and only on cards wide enough to show them (ptzFit).
+
+Where the row covers the video (hero tile, fullscreen except portrait phones) it
+can be hidden: "Views" shows .ptz-body, the chevron hides it again. The state is
+data-ptz-state on the group (hidden by default), kept per camera in localStorage.
+Elsewhere the toggles are not drawn and .ptz-body always shows (see the CSS).
 {% endcomment %}
-<div class="ptz-controls ptz-{{ where }}" role="group" aria-label="Point the camera at" data-camera-id="{{ camera_id }}"{% if home is not None %} data-home-slot="{{ home }}"{% endif %}>
-    {# Everything a "hide presets" control would hide lives in .ptz-body; a toggle can sit beside it and point at it with aria-controls. #}
-    <div class="ptz-body" id="ptz-{{ where }}-{{ camera_id|slugify }}">
-    {% if where == "card" %}<div class="ptz-head" aria-hidden="true">Point the camera at</div>{% endif %}
+{% with body_id="ptz-"|add:where|add:"-"|add:camera_id|slugify %}
+<div class="ptz-controls ptz-{{ where }}" role="group" aria-label="Point the camera at" data-camera-id="{{ camera_id }}" data-ptz-state="hidden"{% if home is not None %} data-home-slot="{{ home }}"{% endif %}>
+    {% if where == "card" %}
+    <button type="button" class="ptz-toggle ptz-views" aria-expanded="false" aria-controls="{{ body_id }}" aria-label="Show camera views ({{ presets|length }})">
+        <i class="fas fa-crosshairs" aria-hidden="true"></i><span aria-hidden="true">Views</span>
+    </button>
+    {% endif %}
+    <div class="ptz-body" id="{{ body_id }}">
+    {% if where == "card" %}<div class="ptz-head"><span aria-hidden="true">Point the camera at</span><button type="button" class="ptz-toggle ptz-hide ptz-hide-head" aria-expanded="true" aria-controls="{{ body_id }}" aria-label="Hide camera views"><i class="fas fa-chevron-down" aria-hidden="true"></i></button></div>{% endif %}
     <div class="ptz-list">
+        {% if where == "card" %}<button type="button" class="ptz-toggle ptz-hide ptz-hide-row" aria-expanded="true" aria-controls="{{ body_id }}" aria-label="Hide camera views"><i class="fas fa-chevron-down" aria-hidden="true"></i></button>{% endif %}
         {% for p in presets %}
         <button type="button" class="ptz-btn" data-camera-id="{{ camera_id }}" data-slot="{{ p.slot }}" aria-label="{{ p.label }}" aria-pressed="false">
             {% if where == "card" %}<span class="ptz-pic" aria-hidden="true"><span class="ptz-num">{{ p.number }}</span>{% if p.picture_url %}<img alt="" data-src="{{ p.picture_url }}">{% endif %}</span>{% endif %}
@@ -19,3 +30,4 @@ fullscreen (data-src), and only on cards wide enough to show them (ptzFit).
     </div>
     <div class="ptz-toast" role="status"></div>
 </div>
+{% endwith %}

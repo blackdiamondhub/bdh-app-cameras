@@ -3301,9 +3301,10 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertNotIn('start', [c[0] for c in calls])
         self.assertIsNone(card.get_attribute('data-talk'))
 
-    def _open_ptz_page(self, home=None, return_home_ms=None, others=()):
+    def _open_ptz_page(self, home=None, return_home_ms=None, others=(), kiosk=None):
         """Admin camera page with one PTZ camera ("hot1"): Hottub (picture) and Stairs (none).
-        Slot 1 fails to move. Returns the card."""
+        Slot 1 fails to move. Returns the card. kiosk True: as on the wall display (window.BDHDisplay);
+        True or False: the hub's messages (bdh.on) are caught in window.__bdhOn[type]."""
         import io
         from PIL import Image
         from selenium.webdriver.common.by import By
@@ -3337,7 +3338,17 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                 'source': f'window.__ptzReturnHomeMs = {int(return_home_ms)};'})['identifier']
             self.addCleanup(self.driver.execute_cdp_cmd, 'Page.removeScriptToEvaluateOnNewDocument',
                             {'identifier': sid})
+        if kiosk is not None:
+            wall = 'window.BDHDisplay = {};' if kiosk else ''
+            sid = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
+                'source': wall + 'window.__bdhOn = {};'
+                          'window.bdh = {on: (type, fn) => { window.__bdhOn[type] = fn; }};'})['identifier']
+            self.addCleanup(self.driver.execute_cdp_cmd, 'Page.removeScriptToEvaluateOnNewDocument',
+                            {'identifier': sid})
         django_cache.clear()
+        clear = ('Storage.clearDataForOrigin', {'origin': self.live_server_url, 'storageTypes': 'local_storage'})
+        self.driver.execute_cdp_cmd(*clear)
+        self.addCleanup(self.driver.execute_cdp_cmd, *clear)
         self.driver.get(f'{self.live_server_url}/cameras/')
         return WebDriverWait(self.driver, 10).until(
             lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="hot1"]'))
@@ -3392,6 +3403,12 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         seen = self._watch_fullscreen()
         card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
         self._wait_fullscreen_handled(seen, card)
+        # Hidden by default: only "Views"; tapping it shows the cards without leaving fullscreen.
+        self.assertTrue(self._shown(card, '.ptz-views'))
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertTrue(self.driver.execute_script("return document.fullscreenElement === arguments[0];", card))
         WebDriverWait(self.driver, 5).until(lambda d: d.execute_script(
             "const i = arguments[0].querySelector('.ptz-btn[data-slot=\"0\"] img');"
             "return i.complete && i.naturalWidth === 64 && i.getClientRects().length > 0;", card))
@@ -3399,7 +3416,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertTrue(src.startswith(f'{self.live_server_url}/cameras/ptz/thumb/hot1/0/'), src)
         self.assertTrue(self._shown(card, '.ptz-btn[data-slot="1"] .ptz-num'), "no picture: the number")
         self.assertTrue(self._shown(card, '.ptz-head'))
-        self.assertEqual(card.find_element(By.CSS_SELECTOR, '.ptz-head').text, 'Point the camera at')
+        self.assertEqual(card.find_element(By.CSS_SELECTOR, '.ptz-head').text.strip(), 'Point the camera at')
 
         # A fullscreen tile hides the hub's notices, so a failed move says so on the tile.
         self.driver.execute_script("bdh.toast = () => { throw new Error('hub toast used in fullscreen'); };")
@@ -3434,6 +3451,21 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                     self.driver.set_window_size(width, 1080)
                     WebDriverWait(self.driver, 3).until(lambda d: d.execute_script(
                         "return window.innerWidth <= arguments[0];", width))
+                    if layout == 'hero':
+                        # Hidden: one 48 px "Views" pill in the corner, clear of the name.
+                        self.driver.execute_script(
+                            "arguments[0].querySelector('.ptz-card').dataset.ptzState = 'hidden';"
+                            "arguments[0].dispatchEvent(new MouseEvent('mouseenter'));", card)
+                        WebDriverWait(self.driver, 3).until(lambda d: d.execute_script("""
+                            const card = arguments[0], r = e => card.querySelector(e).getBoundingClientRect();
+                            const c = card.getBoundingClientRect(), p = r('.ptz-card .ptz-views'), l = r('.cam-label');
+                            const inside = p.height >= 48 && p.left >= c.left && p.right <= c.right
+                                && p.top >= c.top && p.bottom <= c.bottom && c.right - p.right <= 20;
+                            const clear = p.right <= l.left || p.left >= l.right || p.bottom <= l.top || p.top >= l.bottom;
+                            return inside && clear;
+                        """, card), f'Views pill clipped or over the name at {width}px')
+                        self.driver.execute_script(
+                            "arguments[0].querySelector('.ptz-card').dataset.ptzState = 'shown';", card)
                     ActionChains(self.driver).move_to_element(card).perform()
                     self.driver.execute_script("arguments[0].dispatchEvent(new MouseEvent('mouseenter'));", card)
                     WebDriverWait(self.driver, 3).until(lambda d: d.execute_script("""
@@ -3450,6 +3482,113 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                         "return [s.textOverflow, s.whiteSpace, t.scrollWidth > t.clientWidth,"
                         " t.closest('.ptz-btn').getAttribute('aria-label')];", card)
                     self.assertEqual(text, ['ellipsis', 'nowrap', True, long_name])
+
+    def test_ptz_views_toggle_is_kept_shared_and_reset_by_the_screensaver(self):
+        """Hero tile: hidden by default behind "Views". Showing it survives a reload and is the
+        same state in fullscreen; neither toggle opens or closes fullscreen; focus moves to the
+        other toggle. On the wall display the screensaver hides it again."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        others = ['Backyard', 'Garage', 'Deck', 'Driveway']
+        card = self._open_ptz_page(others=others, kiosk=True)
+        self.assertIn('hero', card.get_attribute('class'))
+        views = card.find_element(By.CSS_SELECTOR, '.ptz-views')
+        self.assertTrue(self._shown(card, '.ptz-views'))
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        self.assertEqual(views.get_attribute('aria-label'), 'Show camera views (2)')
+        self.assertEqual(views.get_attribute('aria-expanded'), 'false')
+
+        views.click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertFalse(self._shown(card, '.ptz-views'))
+        self.assertIsNone(self.driver.execute_script("return document.fullscreenElement;"))
+        self.assertTrue(self.driver.execute_script(
+            "return document.activeElement === arguments[0].querySelector('.ptz-hide-row');", card))
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem('cameras.ptzPresets.hot1');"),
+                         'shown')
+
+        self.driver.refresh()
+        card = WebDriverWait(self.driver, 10).until(
+            lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="hot1"]'))
+        WebDriverWait(self.driver, 5).until(lambda d: self._shown(card, '.ptz-body'))
+
+        # Fullscreen shows the same state; hiding there stays in fullscreen.
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        self.assertTrue(self._shown(card, '.ptz-hide-head'))
+        self.assertFalse(self._shown(card, '.ptz-hide-row'))
+        card.find_element(By.CSS_SELECTOR, '.ptz-hide-head').click()
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        self.assertTrue(self.driver.execute_script("return document.fullscreenElement === arguments[0];", card))
+        self.assertTrue(self.driver.execute_script(
+            "return document.activeElement === arguments[0].querySelector('.ptz-views');", card))
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertTrue(self.driver.execute_script("return document.fullscreenElement === arguments[0];", card))
+        self.driver.execute_script("return document.exitFullscreen();")
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script("return !document.fullscreenElement;"))
+        self.assertTrue(self._shown(card, '.ptz-body'), "the grid keeps what fullscreen chose")
+
+        # The wall's screensaver: back to hidden, remembered as hidden.
+        self.driver.execute_script("window.__bdhOn.screensaver({bdh: 1, type: 'screensaver', on: true});")
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        self.assertTrue(self._shown(card, '.ptz-views'))
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem('cameras.ptzPresets.hot1');"),
+                         'hidden')
+
+    def test_ptz_views_state_is_not_reset_off_the_wall(self):
+        """Phones and desktops keep their choice: only the kiosk listens for the screensaver."""
+        from selenium.webdriver.common.by import By
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        card = self._open_ptz_page(others=['Backyard', 'Garage', 'Deck', 'Driveway'], kiosk=False)
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertFalse(self.driver.execute_script("return 'screensaver' in window.__bdhOn;"))
+
+    def test_ptz_phone_landscape_fullscreen_fits_beside_the_arrows(self):
+        """844x390 fullscreen: "Views" and the shown presets stay on screen, 48 px tall, and
+        clear of the camera arrows and the camera name (they used to run off the top)."""
+        from selenium.webdriver.common.by import By
+
+        # An exact viewport: headless window sizes include browser chrome and a minimum size.
+        self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride',
+                                    {'width': 844, 'height': 390, 'deviceScaleFactor': 1, 'mobile': False})
+        self.addCleanup(self.driver.execute_cdp_cmd, 'Emulation.clearDeviceMetricsOverride', {})
+        card = self._open_ptz_page(others=['Backyard'])
+        self.assertEqual(self.driver.execute_script("return [innerWidth, innerHeight];"), [844, 390])
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        boxes = """
+            const card = arguments[0], box = e => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; },
+              r = s => { const e = card.querySelector(s); return e && e.getClientRects().length ? box(e) : null; };
+            const vis = [...card.querySelectorAll(arguments[1])].filter(e => e.getClientRects().length).map(box);
+            return {card: box(card), prev: r('.cam-fs-prev'), next: r('.cam-fs-next'), label: r('.cam-label'), vis};"""
+        hit = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+        for state, sel in (('hidden', '.ptz-views'), ('shown', '.ptz-controls')):
+            if state == 'shown':
+                card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+            m = self.driver.execute_script(boxes, card, sel)
+            self.assertTrue(m['vis'], state)
+            for b in m['vis']:
+                c = m['card']
+                self.assertTrue(c[0] <= b[0] and c[1] <= b[1] and b[2] <= c[2] and b[3] <= c[3], (state, b, c))
+                for other in ('prev', 'next', 'label'):
+                    self.assertIsNotNone(m[other], other)
+                    self.assertFalse(hit(b, m[other]), (state, other, b, m[other]))
+        sizes = self.driver.execute_script(
+            "return [...arguments[0].querySelectorAll('.ptz-btn, .ptz-hide-head')]"
+            ".filter(e => e.getClientRects().length).map(e => e.getBoundingClientRect().height);", card)
+        self.assertGreaterEqual(len(sizes), 2)
+        self.assertTrue(all(h >= 48 for h in sizes), sizes)
 
     def _open_unlock_page(self):
         """Admin camera page in fullscreen on door1, mapped to a door; returns (card, unlock mock)."""
@@ -9050,6 +9189,25 @@ class PtzPageTests(GuestTestCase):
         self.assertNotIn("data-home-slot", html)
         self.assertNotRegex(html, r'class="ptz-btn"[^>]*aria-pressed="true"')
         self.assertRegex(html, r'class="cam-card[^"]*has-ptz')
+
+    def test_views_toggle_starts_hidden_and_points_at_the_row(self):
+        """One "Views" toggle per tile (none under the tile on phones), hidden by default,
+        counting the presets; both toggles control the tile's row. Also without an account."""
+        import re
+
+        for presets, n in (([{"slot": 0, "label": "Hottub", "hash": "", "picture": False},
+                             {"slot": 2, "label": "Stairs", "hash": "", "picture": False}], 2),
+                           (ptz_mod.fallback(), len(ptz_mod.fallback()))):
+            with self.subTest(n=n):
+                html = self.page(presets)
+                self.assertEqual(html.count('class="ptz-toggle ptz-views"'), 1)
+                self.assertIn(f'aria-label="Show camera views ({n})"', html)
+                self.assertEqual(len(re.findall(r'class="ptz-controls ptz-(?:card|flow)"[^>]*data-ptz-state="hidden"', html)), 2)
+                self.assertEqual(html.count('aria-label="Hide camera views"'), 2)
+                controls = set(re.findall(r'class="ptz-toggle[^"]*"[^>]*aria-controls="([^"]+)"', html))
+                self.assertEqual(controls, {"ptz-card-pub"})
+                self.assertIn('class="ptz-body" id="ptz-card-pub"', html)
+                self.assertIn('class="ptz-body" id="ptz-flow-pub"', html)
 
 
 class PtzThumbViewTests(GuestTestCase):
