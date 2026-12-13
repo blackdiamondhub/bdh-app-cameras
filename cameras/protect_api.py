@@ -685,28 +685,30 @@ def _fetch_cameras_from_site_ex(host, api_key, site_name=None):
             else:
                 complete = False
 
-        # Collect PTZ results, then read each PTZ camera's presets (names,
-        # home match, pictures) through the site's events worker.
-        preset_futures = {}
+        # Collect PTZ results. Each PTZ camera's presets (names, home match,
+        # pictures) are read in the background through the site's events
+        # worker; this list carries what was last read and never waits for it.
         for f in as_completed(ptz_futures):
             camera_id = ptz_futures[f]
             is_ptz = f.result()
             if is_ptz is None:
                 complete = False
             if camera_id in rtsps_results and is_ptz:
-                rtsps_results[camera_id]['is_ptz'] = True
-                preset_futures[pool.submit(ptz.camera_presets, host, camera_id, django_cache)] = camera_id
-        for f in as_completed(preset_futures):
-            cam = rtsps_results[preset_futures[f]]
-            try:
-                presets, home, ok = f.result()
-            except Exception as err:  # never lose the camera over its presets
-                logger.warning("PTZ presets of %s failed: %s", cam['camera_id'], err)
-                presets, home, ok = ptz.fallback(), None, False
-            complete = complete and ok
-            cam['presets'] = presets
-            cam['ptz_home'] = home
-            cam['ptz_presets'] = len(presets)
+                cam = rtsps_results[camera_id]
+                cam['is_ptz'] = True
+                try:
+                    ptz.schedule(host, camera_id)
+                    presets, home = ptz.current(host, camera_id)
+                except Exception as err:  # never lose the camera over its presets
+                    logger.warning("PTZ presets of %s failed: %s", camera_id, err)
+                    presets, home = ptz.fallback(), None
+                cam['presets'] = presets
+                cam['ptz_home'] = home
+                cam['ptz_presets'] = len(presets)
+        try:
+            ptz.prune(host, [cid for cid, _, _, _ in pending])
+        except Exception as err:
+            logger.warning("PTZ store not pruned: %s", err)
 
         # A camera without talkback is still a camera; don't shorten the cache for it.
         for f in as_completed(talk_futures):

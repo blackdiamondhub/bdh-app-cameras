@@ -209,6 +209,7 @@ def _register_missing(go2rtc_url, wanted, listing, deadline, require_listing):
 
 
 PAGE_STREAM_WAIT = 3.0  # s a request (page, pop-up, talk) waits on go2rtc (the proxy gives up at 30)
+PTZ_LOOK_INTERVAL = 60  # s: a page asking for a camera's presets triggers a Protect read at most this often
 PUT_TIMEOUT = 5
 LIST_TIMEOUT = 5
 
@@ -526,15 +527,15 @@ def camera_feed_view(request):
         sites = []
         for site in site_data:
             all_cameras = site.get('cameras', [])
+            now = {cam.get('camera_id', ''): _ptz_now(site.get('host'), cam)
+                   for cam in all_cameras if ptz and cam.get('is_ptz')}
             streams = [
                 {
                     'name': cam['stream_name'],
                     'display_name': cam['name'],
                     'camera_id': cam.get('camera_id', ''),
                     'is_ptz': ptz and cam.get('is_ptz', False),
-                    'ptz_presets': cam.get('ptz_presets', 0) if ptz else 0,
-                    'presets': _page_presets(cam) if ptz and cam.get('is_ptz') else [],
-                    'ptz_home': cam.get('ptz_home') if ptz else None,
+                    **_ptz_fields(cam.get('camera_id', ''), now.get(cam.get('camera_id', ''))),
                     'has_low': bool(cam.get('rtsp_url_low', '')),
                     'is_doorbell': cam.get('is_doorbell', False),
                     'has_mic': cam.get('has_mic', False),
@@ -867,51 +868,105 @@ def go2rtc_script(request, name):
     return resp
 
 
-def _page_presets(cam):
-    """A PTZ camera's presets for the page: ``[{slot, label, picture_url}]``.
+def _ptz_now(host, cam):
+    """``(presets, home)`` of a PTZ camera: the last background read, else what the cached list carries.
 
-    Cameras cached before preset lists existed get "Preset 1..N".
+    The background read (ptz.schedule) usually finishes after the camera list
+    was cached, so the page and endpoints take it from the store, not from
+    the cached list.
     """
+    live = ptz_mod.last_read(host, cam.get('camera_id', '')) if host else None
+    if live is not None:
+        return live
     presets = cam.get('presets')
-    if presets is None:
+    if presets is None:  # cached before preset lists existed
         presets = ptz_mod.fallback(cam.get('ptz_presets', 0))
-    camera_id = cam.get('camera_id', '')
+    return presets, cam.get('ptz_home')
+
+
+def _ptz_fields(camera_id, now):
+    """The page's PTZ fields of a camera from ``_ptz_now()`` (None: no PTZ or no PTZ permission)."""
+    if now is None:
+        return {'ptz_presets': 0, 'presets': [], 'ptz_home': None}
+    presets, home = now
+    return {'ptz_presets': len(presets), 'presets': _page_presets(camera_id, presets), 'ptz_home': home}
+
+
+def _ptz_camera(camera_id):
+    """``(host, cam)`` of a camera in get_protect_cameras(), or (None, None)."""
+    for site in get_protect_cameras() or []:
+        for cam in site.get('cameras', []):
+            if cam.get('camera_id') == camera_id:
+                return site.get('host'), cam
+    return None, None
+
+
+def _page_presets(camera_id, presets):
+    """A PTZ camera's presets for the page: ``[{slot, number, label, picture_url}]``.
+
+    The picture URL carries the picture's version, so a changed picture gets a
+    new URL and the browser fetches it.
+    """
     out = []
     for p in presets:
         url = ''
         if p.get('picture') and camera_id:
-            url = reverse('ptz_thumb', args=[camera_id, p['slot']]) + f"?h={p.get('hash', '')}"
+            version = p.get('version') or p.get('hash', '')
+            url = reverse('ptz_thumb', args=[camera_id, p['slot']]) + f"?v={version}"
         out.append({'slot': p['slot'], 'number': p['slot'] + 1, 'label': p['label'], 'picture_url': url})
     return out
 
 
 @require_GET
-def ptz_thumb(request, camera_id, slot):
-    """A preset's saved picture, from the app's store (fetched through the events worker on a miss).
+def ptz_presets(request, camera_id):
+    """The camera's presets as the page shows them, for a page that's been open a while.
 
-    Same checks as moving the camera. ``no-cache`` with an ETag, so a re-saved
-    picture replaces the old one in the browser at the next look.
+    Same checks as moving the camera. Also asks for a background read (at most
+    once a minute per camera), so a preset re-saved in Protect shows on the
+    next look.
     """
     if not (policy.can_view(request, camera_id, get_protect_cameras) and policy.can_ptz(request)):
         return _forbidden()
-    host, preset = ptz_mod.find(get_protect_cameras(), camera_id, slot)
+    host, cam = _ptz_camera(camera_id)
+    if cam is None or not cam.get('is_ptz'):
+        raise Http404
+    if host:
+        ptz_mod.schedule(host, camera_id, min_interval=PTZ_LOOK_INTERVAL)
+    presets, home = _ptz_now(host, cam)
+    resp = JsonResponse({'presets': _page_presets(camera_id, presets), 'home': home})
+    resp['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+@require_GET
+def ptz_thumb(request, camera_id, slot):
+    """A preset's saved picture, from the app's store (the background read fills it).
+
+    Same checks as moving the camera. The page asks for ``?v=<version>``; that
+    URL is cacheable, anything else is ``no-cache`` with an ETag.
+    """
+    if not (policy.can_view(request, camera_id, get_protect_cameras) and policy.can_ptz(request)):
+        return _forbidden()
+    host, cam = _ptz_camera(camera_id)
+    if cam is None:
+        raise Http404
+    preset = next((p for p in _ptz_now(host, cam)[0] if p.get('slot') == slot), None)
     if preset is None:
         raise Http404
     data, etag = ptz_mod.picture(camera_id, slot, preset.get('hash', ''))
     if data is None:
-        worker = events.worker_for_host(host) if host else None
-        if worker is None or not worker.ready:
-            raise Http404
-        if ptz_mod.sync_picture(worker, host, camera_id, slot, preset.get('hash', ''), force=True):
-            data, etag = ptz_mod.picture(camera_id, slot, preset.get('hash', ''))
-        if data is None:
-            raise Http404
+        if host:
+            ptz_mod.schedule(host, camera_id)
+        raise Http404
     if request.headers.get('If-None-Match') == etag:
         resp = HttpResponse(status=304)
     else:
         resp = HttpResponse(data, content_type='image/jpeg')
     resp['ETag'] = etag
-    resp['Cache-Control'] = 'private, no-cache'
+    if request.GET.get('v') and request.GET.get('v') == preset.get('version'):
+        resp['Cache-Control'] = 'private, max-age=86400'
+    else:
+        resp['Cache-Control'] = 'private, no-cache'
     return resp
 
 

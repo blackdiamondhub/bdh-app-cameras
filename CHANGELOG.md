@@ -13,13 +13,25 @@
 - Pictures are fetched by the app through the events worker's existing Protect session (no extra
   logins), kept under /data, and served from the app's own endpoint with the same checks as
   moving the camera. They're refreshed when Protect's hash changes and revalidated with their ETag
-  every refresh, so a re-saved preset shows its new picture within one refresh.
+  (at most every 4 minutes, on the 5-minute camera-list refresh or when a page looks at the
+  presets), so a re-saved preset shows its new picture within one refresh.
 - Phones show the chips under the tile, wrapping, instead of on the video.
 - On the video (hero tile, fullscreen, phone landscape fullscreen) the presets start hidden behind
   a "Views" button; a chevron hides them again. The choice is kept per camera in the browser and
   shared by the tile and fullscreen. On the wall display it goes back to hidden when the
   screensaver starts (needs the hub to tell apps about the screensaver). Phones in portrait show
   the presets in flow, with no toggle.
+- Presets are read in the background (two at a time, at most every 20 s per camera, cancelled
+  after 30 s), so a slow or failing Protect preset endpoint never holds up the camera list,
+  streams or detections. Pictures are fetched together, each bounded. Pictures and lists of slots
+  or cameras that are gone from Protect are deleted.
+- An open page picks up re-saved pictures and renamed presets when the presets are shown again or
+  fullscreen is entered.
+- Taps on presets go one at a time: a second tap waits for the first move, and a failed move puts
+  the highlight back on the last preset the camera accepted. The spinner shows over the button
+  without changing its size. Long names wrap to two lines before "…". The crosshair glyph shows
+  only on standalone preset buttons. Touch screens never show the hover chips on small tiles.
+- Only Protect's exact default name "Preset" becomes "Preset N"; a name like "Preset 7" is kept.
 
 ## 2.8.0b24
 

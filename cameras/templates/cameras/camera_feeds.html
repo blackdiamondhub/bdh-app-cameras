@@ -233,40 +233,63 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
        picture cards under "Point the camera at". Phones: chips under the tile. */
     .ptz-controls { display: none; z-index: 3; }
     .cam-card .ptz-controls { position: absolute; right: 12px; bottom: 12px; max-width: calc(100% - 24px); }
-    .cam-card:hover .ptz-controls,
+    /* Other tiles show their chips on hover, only where there is a mouse (a phone's
+       or the wall's tap would flash them on its way into fullscreen). ptz-hover is
+       set by the script: the screen can hover, or a mouse pointer moved. */
+    .ptz-hover .cam-card:hover .ptz-controls { display: block; }
     .cam-card.hero .ptz-controls,
     .cam-card:fullscreen .ptz-controls { display: block; }
     .cam-card.hero .ptz-controls { right: 16px; bottom: 13px; max-width: calc(100% - 32px); }
-    .cam-card.ptz-stack .ptz-controls { left: 12px; right: 12px; bottom: 60px; }
-    .cam-card.hero.ptz-stack .ptz-controls { left: 16px; right: 16px; bottom: 68px; }
-    .cam-card.ptz-stack .ptz-list { justify-content: flex-start; }
+    .cam-card.ptz-stack:not(:fullscreen) .ptz-controls { left: 12px; right: 12px; bottom: 60px; }
+    .cam-card.hero.ptz-stack:not(:fullscreen) .ptz-controls { left: 16px; right: 16px; bottom: 68px; }
+    .cam-card.ptz-stack:not(:fullscreen) .ptz-list { justify-content: flex-start; }
     .ptz-head { display: none; }
     .ptz-list { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
     .ptz-btn {
-        height: 48px; max-width: 220px; min-width: 48px; padding: 0 16px; box-sizing: border-box;
+        position: relative; min-height: 48px; max-width: 220px; min-width: 48px; padding: 4px 16px; box-sizing: border-box;
         border-radius: 999px; border: 1px solid rgba(255,255,255,.16); background: rgba(10,18,28,.8);
         color: #eef3fa; font: inherit; font-size: 18px; font-weight: 600; cursor: pointer;
         display: inline-flex; align-items: center; transition: background .15s ease, transform .1s ease;
     }
     .ptz-btn:hover { background: rgba(32,46,66,.92); }
     .ptz-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
-    .ptz-glyph { flex: none; font-size: 15px; color: #9fb0c8; }
-    .ptz-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    /* Two lines before the "…"; the button's aria-label always has the full name. */
+    .ptz-text {
+        min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 1.15; text-align: left;
+        display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    }
+    /* The crosshair only on buttons that stand alone: phone chips under the tile
+       and the hover chips of other tiles. */
+    .ptz-glyph { display: none; flex: none; width: 1em; text-align: center; font-size: 15px; color: #9fb0c8; }
+    .ptz-flow .ptz-glyph,
+    .cam-card:not(.hero):not(:fullscreen) .ptz-glyph { display: inline-block; }
     .ptz-pic { display: none; }
-    /* Pressed look at once; the spinner only if the camera takes a while. */
+    /* Pressed look at once; the spinner only if the camera takes a while, drawn
+       over the button so nothing changes size. */
     .ptz-btn.pending { transform: scale(.96); border-color: rgba(255,195,92,.7); }
-    .ptz-btn.spinning .ptz-glyph { animation: ptz-spin 1s linear infinite; }
-    .ptz-btn.spinning .ptz-glyph::before { content: "\f1ce"; }
+    .ptz-btn.spinning .ptz-name { opacity: .35; }
+    .ptz-btn.spinning::after {
+        content: ""; position: absolute; top: 50%; left: 50%; width: 22px; height: 22px; margin: -14px 0 0 -14px;
+        border: 3px solid rgba(255,255,255,.3); border-top-color: #fff; border-radius: 50%;
+        animation: ptz-spin .8s linear infinite;
+    }
     @keyframes ptz-spin { to { transform: rotate(360deg); } }
     /* Where the camera points: the same amber everywhere. */
     .ptz-btn[aria-pressed="true"] { background: #ffc35c; border-color: #ffc35c; color: #1a1208; }
     .ptz-btn[aria-pressed="true"] .ptz-glyph { color: #1a1208; }
+    .ptz-btn[aria-pressed="true"].spinning::after { border-color: rgba(26,18,8,.3); border-top-color: #1a1208; }
+    /* A failed move: the hub's error toast, drawn here when the hub can't show it
+       (fullscreen covers the hub, or the app runs on its own). */
     .ptz-toast {
-        display: none; margin-top: 8px; padding: 10px 14px; border-radius: 10px; background: #3a1d1d;
-        border: 1px solid #a84a4a; color: #ffe1e1; font-size: 16px; font-weight: 600;
+        display: none; align-items: center; gap: 12px; box-sizing: border-box; min-height: 56px;
+        width: max-content; max-width: min(760px, calc(100vw - 24px)); padding: 8px 22px;
+        border-radius: 16px; background: #b91c1c; border: 1px solid #b91c1c; color: #fff;
+        font-size: 20px; font-weight: 600; line-height: 1.3; box-shadow: 0 12px 36px rgba(0,0,0,.5);
     }
-    .ptz-toast.show { display: block; }
-    .cam-card .ptz-toast { position: absolute; right: 0; bottom: 100%; margin: 0 0 8px; white-space: nowrap; }
+    .ptz-toast svg { flex: none; width: 26px; height: 26px; }
+    .ptz-toast.show { display: flex; }
+    .cam-card .ptz-toast { position: absolute; right: 0; bottom: 100%; margin: 0 0 12px; }
+    @media (max-width: 600px) { .ptz-toast { font-size: 17px; min-height: 52px; padding: 8px 18px; } }
 
     /* Fullscreen: picture cards. Pictures only on cards >= 160 px (else no-pic). */
     .cam-card:fullscreen .ptz-controls {
@@ -293,6 +316,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         background: rgba(255,195,92,.14); border: 2px solid #ffc35c; color: #ffc35c; padding: 5px;
     }
     .cam-card:fullscreen .ptz-btn[aria-pressed="true"] .ptz-glyph { color: #ffc35c; }
+    .cam-card:fullscreen .ptz-btn[aria-pressed="true"].spinning::after { border-color: rgba(255,255,255,.3); border-top-color: #fff; }
 
     /* Hide/show, only where the row covers the video: the hero tile and fullscreen
        (not portrait phones, whose cards sit below the picture). Hidden by default:
@@ -311,7 +335,6 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="hidden"] .ptz-body { display: none; }
     .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="hidden"] .ptz-views { display: inline-flex; }
     .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="shown"] .ptz-hide-row { display: inline-flex; }
-    .cam-card.hero:not(:fullscreen) .ptz-controls[data-ptz-state="shown"] .ptz-btn:not(.spinning) .ptz-glyph { display: none; }
     .cam-card:fullscreen .ptz-head { align-items: center; justify-content: space-between; gap: 12px; }
     .ptz-hide-head { margin: -12px -8px -12px 0; }
     @media not all and (max-width: 600px) and (orientation: portrait) {
@@ -326,10 +349,12 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 
     /* Phones: chips in the page flow under the tile; the tile's own copy only in fullscreen. */
     .ptz-flow { padding: 0 2px; }
+    .ptz-flow .ptz-toast { margin-top: 8px; }
     .ptz-flow .ptz-list { justify-content: flex-start; }
     @media (max-width: 900px) {
         .ptz-flow { display: block; }
-        .cam-card:not(:fullscreen) .ptz-controls { display: none; }
+        .cam-card:not(:fullscreen) .ptz-controls,
+        .ptz-hover .cam-card:not(:fullscreen):hover .ptz-controls { display: none; }
     }
     @media (max-width: 600px) {
         .cam-card:fullscreen .ptz-controls { left: 12px; right: 12px; max-width: none; padding: 10px 12px 12px; }
@@ -338,17 +363,21 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         .cam-card:fullscreen .ptz-btn { width: auto; min-width: 0; }
         .cam-card.has-ptz:fullscreen .cam-label { top: 84px; bottom: auto; left: 16px; font-size: 16px; }
     }
-    /* Phones in landscape: too short for picture cards over the video, so one row of
-       name cards right of the camera name, and the arrows lifted clear of it. */
+    /* Phones in landscape: too short for picture cards over the video, so name
+       chips (their own width, a second row if needed) right of the camera name.
+       The panel keeps clear of the arrow column, and the arrows sit 8 px or more
+       below the close button. */
     @media (orientation: landscape) and (max-height: 500px) {
-        .cam-card:fullscreen .ptz-controls { left: auto; right: 24px; max-width: calc(100% - 200px); padding: 8px 12px 10px; }
+        .cam-card:fullscreen .ptz-controls { left: auto; right: 96px; max-width: calc(100% - 272px); padding: 8px 12px 10px; }
+        .cam-card:fullscreen .ptz-controls[data-ptz-state="hidden"] { right: 24px; }
         .cam-card:fullscreen .ptz-head { font-size: 15px; margin-bottom: 6px; }
-        .cam-card:fullscreen .ptz-list { flex-wrap: nowrap; gap: 8px; }
-        .cam-card:fullscreen .ptz-btn { width: auto; flex: 1 1 0; min-width: 0; max-width: 184px; min-height: 48px; justify-content: center; }
+        .cam-card:fullscreen .ptz-list { flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+        .cam-card:fullscreen .ptz-btn { width: auto; flex: none; min-width: 48px; max-width: 220px; min-height: 48px; padding: 4px 14px; justify-content: center; }
         .cam-card:fullscreen .ptz-btn .ptz-pic { display: none; }
-        .cam-card:fullscreen .ptz-name { padding: 4px 6px; }
+        .cam-card:fullscreen .ptz-btn .ptz-name,
+        .cam-card:fullscreen .ptz-btn.no-pic .ptz-name { padding: 0; min-height: 0; }
         .cam-card.has-ptz:fullscreen .cam-fs-prev,
-        .cam-card.has-ptz:fullscreen .cam-fs-next { top: 25%; }
+        .cam-card.has-ptz:fullscreen .cam-fs-next { top: 108px; }
     }
     /* Portrait phones: the letterboxed picture would sit behind the preset cards,
        so lift it into the space above them and keep the camera arrows on it. */
@@ -1859,14 +1888,22 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     // PTZ presets. The highlight shows where this screen last sent the camera,
     // once the camera accepted it; 30 s after the last tap here Protect sends
     // it home, so the highlight goes to the preset at home (if any) or clears.
+    // Moves from this screen go one at a time: a tap while one is on its way
+    // waits for it (the latest such tap only).
     (() => {
         const GOTO_URL = '{% url "ptz_goto" %}';
+        const LIST_URL = id => '{% url "ptz_presets" "CAMID" %}'.replace('CAMID', encodeURIComponent(id));
         const RETURN_HOME_MS = window.__ptzReturnHomeMs || 30000;  // tests shorten it
+        const LIST_MS = window.__ptzListMs ?? 15000;  // a camera's list is asked for at most this often
         const SPIN_MS = 250;
         const PIC_MIN_PX = 160;
         const FAILED = "Couldn't move the camera. Try again.";
         const KEY = 'cameras.ptzPresets.';
         const state = {};
+        // Hover chips on ordinary tiles: only with a mouse, never from a touch.
+        const canHover = () => document.documentElement.classList.add('ptz-hover');
+        try { if (matchMedia('(any-hover: hover)').matches) canHover(); } catch (e) { /* no hover then */ }
+        addEventListener('pointermove', e => { if (e.pointerType === 'mouse') canHover(); }, {passive: true});
         const groups = id => [...document.querySelectorAll('.ptz-controls')].filter(g => g.dataset.cameraId === id);
         const homeOf = id => {
             const g = groups(id).find(g => g.dataset.homeSlot !== undefined);
@@ -1882,7 +1919,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             // The hub draws toasts outside the app's frame, which a fullscreen tile hides.
             if (!document.fullscreenElement && window.bdh && bdh.toast && bdh.toast(FAILED, 'error')) return;
             const t = group.querySelector('.ptz-toast');
-            t.textContent = FAILED;
+            t.querySelector('.ptz-toast-text').textContent = FAILED;
             t.classList.add('show');
             clearTimeout(t._hide);
             t._hide = setTimeout(() => t.classList.remove('show'), 4000);
@@ -1891,7 +1928,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             const id = g.dataset.cameraId;
             g.dataset.ptzState = stored(id);
             if (state[id]) return;
-            state[id] = {active: null, timer: 0, seq: 0};
+            state[id] = {active: null, timer: 0, moving: null, queued: null, asked: 0};
             highlight(id, homeOf(id));
         });
         // Hide/show (drawn only where the row covers the video; see the CSS). One
@@ -1903,6 +1940,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             groups(id).forEach(g => { g.dataset.ptzState = st; });
             try { localStorage.setItem(KEY + id, st); } catch (e) { /* this page only */ }
             ptzCards.filter(c => c.querySelector(`.ptz-controls[data-camera-id="${CSS.escape(id)}"]`)).forEach(fit);
+            if (st === 'shown') revalidate(id);
             if (!from) return;
             const g = from.closest('.ptz-controls');
             const next = [...g.querySelectorAll(st === 'shown' ? '.ptz-hide' : '.ptz-views')]
@@ -1915,9 +1953,76 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 setState(b.closest('.ptz-controls').dataset.cameraId, b.classList.contains('ptz-views') ? 'shown' : 'hidden', b);
             });
         });
-        // The wall display starts hidden again after the screensaver.
+        // The wall display starts hidden again after the screensaver, every camera
+        // (also ones on other tabs or no longer on the page).
         if (window.BDHDisplay && window.bdh && bdh.on) {
-            bdh.on('screensaver', d => { if (d.on !== false) Object.keys(state).forEach(id => setState(id, 'hidden')); });
+            bdh.on('screensaver', d => {
+                if (d && d.on === false) return;
+                try {
+                    for (let i = 0; i < localStorage.length; i++) {
+                        const k = localStorage.key(i);
+                        if (k && k.startsWith(KEY)) localStorage.setItem(k, 'hidden');
+                    }
+                } catch (e) { /* nothing kept */ }
+                Object.keys(state).forEach(id => setState(id, 'hidden'));
+            });
+        }
+
+        // A page open for a while: names and pictures as Protect has them now.
+        // Asked for when the row is shown and when a tile goes fullscreen.
+        function revalidate(id) {
+            const s = state[id];
+            if (!s || Date.now() - s.asked < LIST_MS) return;
+            s.asked = Date.now();
+            fetch(LIST_URL(id), {headers: {'Accept': 'application/json'}})
+                .then(r => r.ok ? r.json() : null).catch(() => null).then(data => {
+                    if (!data || !Array.isArray(data.presets)) return;
+                    const bySlot = new Map(data.presets.map(p => [p.slot, p]));
+                    groups(id).forEach(g => {
+                        if (data.home === null || data.home === undefined) delete g.dataset.homeSlot;
+                        else g.dataset.homeSlot = data.home;
+                        g.querySelectorAll('.ptz-btn').forEach(b => update(b, bySlot.get(Number(b.dataset.slot))));
+                    });
+                    const card = ptzCards.find(c => c.dataset.cameraId === id);
+                    if (card) fit(card);
+                });
+        }
+        function update(btn, p) {
+            if (!p) return;  // a preset gone since the page loaded stays until a reload
+            btn.setAttribute('aria-label', p.label);
+            const text = btn.querySelector('.ptz-text');
+            if (text.textContent !== p.label) text.textContent = p.label;
+            const pic = btn.querySelector('.ptz-pic');
+            if (!pic) return;
+            let img = pic.querySelector('img');
+            if (!p.picture_url) { if (img) img.remove(); return; }
+            if (!img) { img = document.createElement('img'); img.alt = ''; pic.appendChild(img); }
+            if (img.dataset.src === p.picture_url) return;
+            img.dataset.src = p.picture_url;
+            img.classList.remove('broken');
+            if (img.getAttribute('src')) img.src = p.picture_url;
+        }
+
+        function settle(m) {
+            clearTimeout(m.spin);
+            m.btn.classList.remove('pending', 'spinning');
+        }
+        function send(id, m) {
+            const s = state[id];
+            s.moving = m;
+            fetch(GOTO_URL, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+                body: JSON.stringify({camera_id: id, slot: m.slot}),
+            }).then(r => r.ok ? r.json() : {success: false}).catch(() => ({success: false})).then(res => {
+                settle(m);
+                if (res && res.success === true) highlight(id, m.slot);
+                else failed(m.btn);  // the highlight stays where the camera last went
+                s.moving = null;
+                const next = s.queued;
+                s.queued = null;
+                if (next) send(id, next);
+            });
         }
         document.querySelectorAll('.ptz-btn').forEach(btn => {
             btn.addEventListener('click', e => {
@@ -1925,24 +2030,19 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 const id = btn.dataset.cameraId;
                 const slot = Number(btn.dataset.slot);
                 const s = state[id];
-                const seq = ++s.seq;
-                btn.classList.add('pending');
-                const spin = setTimeout(() => btn.classList.add('spinning'), SPIN_MS);
                 clearTimeout(s.timer);
                 s.timer = setTimeout(() => highlight(id, homeOf(id)), RETURN_HOME_MS);
-                fetch(GOTO_URL, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
-                    body: JSON.stringify({camera_id: id, slot: slot}),
-                }).then(r => r.ok ? r.json() : {success: false}).catch(() => ({success: false})).then(res => {
-                    clearTimeout(spin);
-                    btn.classList.remove('pending', 'spinning');
-                    if (res && res.success === true) {
-                        if (seq === s.seq) highlight(id, slot);
-                    } else {
-                        failed(btn);
-                    }
-                });
+                if (s.moving && s.moving.slot === slot) {
+                    // Already on its way there: drop a move queued since.
+                    if (s.queued) { settle(s.queued); s.queued = null; }
+                    return;
+                }
+                if (s.queued && s.queued.slot === slot) return;
+                btn.classList.add('pending');
+                const m = {btn, slot, spin: setTimeout(() => btn.classList.add('spinning'), SPIN_MS)};
+                if (!s.moving) { send(id, m); return; }
+                if (s.queued) settle(s.queued);
+                s.queued = m;
             });
         });
 
@@ -1959,11 +2059,12 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         }
         // Fullscreen: pictures only on cards wide enough; loaded only then.
         function fitPictures(card) {
+            card.classList.remove('ptz-stack');  // the grid's layout, not fullscreen's
             card.querySelectorAll('.ptz-controls .ptz-btn').forEach(b => {
                 const small = b.getBoundingClientRect().width < PIC_MIN_PX;
                 b.classList.toggle('no-pic', small);
                 const img = b.querySelector('img[data-src]');
-                if (small || !img || img.getAttribute('src')) return;
+                if (small || !img || img.getAttribute('src') === img.dataset.src) return;
                 img.addEventListener('error', () => img.classList.add('broken'), {once: true});
                 img.src = img.dataset.src;
             });
@@ -1978,7 +2079,11 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             card.addEventListener('mouseenter', () => fitRow(card));
             fit(card);
         });
-        document.addEventListener('fullscreenchange', () => requestAnimationFrame(() => ptzCards.forEach(fit)));
+        document.addEventListener('fullscreenchange', () => requestAnimationFrame(() => {
+            ptzCards.forEach(fit);
+            const card = document.fullscreenElement;
+            if (card && ptzCards.includes(card)) revalidate(card.dataset.cameraId);
+        }));
         document.querySelectorAll('.site-tab').forEach(t => t.addEventListener('click', () =>
             requestAnimationFrame(() => ptzCards.forEach(fit))));
     })();
