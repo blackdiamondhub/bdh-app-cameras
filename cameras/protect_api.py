@@ -23,7 +23,7 @@ import urllib3
 
 from django.core.cache import cache as django_cache
 
-from . import config
+from . import config, ptz
 from .deadline import Deadline
 from .pool import Pool
 
@@ -417,7 +417,7 @@ def _find_site_for_camera(camera_id):
     return None, None
 
 
-PTZ_DEFAULT_PRESETS = 4
+PTZ_DEFAULT_PRESETS = ptz.DEFAULT_COUNT
 PTZ_CACHE_KEY_PREFIX = 'protect_ptz_'
 PTZ_CACHE_TTL = 24 * 3600
 
@@ -685,15 +685,30 @@ def _fetch_cameras_from_site_ex(host, api_key, site_name=None):
             else:
                 complete = False
 
-        # Collect PTZ results
+        # Collect PTZ results. Each PTZ camera's presets (names, home match,
+        # pictures) are read in the background through the site's events
+        # worker; this list carries what was last read and never waits for it.
         for f in as_completed(ptz_futures):
             camera_id = ptz_futures[f]
             is_ptz = f.result()
             if is_ptz is None:
                 complete = False
             if camera_id in rtsps_results and is_ptz:
-                rtsps_results[camera_id]['is_ptz'] = True
-                rtsps_results[camera_id]['ptz_presets'] = PTZ_DEFAULT_PRESETS
+                cam = rtsps_results[camera_id]
+                cam['is_ptz'] = True
+                try:
+                    ptz.schedule(host, camera_id)
+                    presets, home = ptz.current(host, camera_id)
+                except Exception as err:  # never lose the camera over its presets
+                    logger.warning("PTZ presets of %s failed: %s", camera_id, err)
+                    presets, home = ptz.fallback(), None
+                cam['presets'] = presets
+                cam['ptz_home'] = home
+                cam['ptz_presets'] = len(presets)
+        try:
+            ptz.prune(host, [cid for cid, _, _, _ in pending])
+        except Exception as err:
+            logger.warning("PTZ store not pruned: %s", err)
 
         # A camera without talkback is still a camera; don't shorten the cache for it.
         for f in as_completed(talk_futures):

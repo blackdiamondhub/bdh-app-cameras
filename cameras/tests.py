@@ -1917,10 +1917,12 @@ class PtzTemplateTests(TestCase):
         response = self.client.get("/cameras/")
         content = response.content.decode()
 
-        self.assertIn('class="ptz-controls"', content)
-        self.assertIn('class="ptz-btn"', content)
-        # 4 preset buttons labeled 1-4
-        self.assertEqual(content.count('class="ptz-btn"'), 4)
+        self.assertIn('class="ptz-controls ptz-card"', content)
+        self.assertIn('class="ptz-controls ptz-flow"', content)
+        # Cached before preset lists: "Preset 1..4" chips, in the tile and in the phone flow
+        self.assertEqual(content.count('class="ptz-btn"'), 8)
+        for n in range(1, 5):
+            self.assertIn(f'aria-label="Preset {n}"', content)
         self.assertIn('data-camera-id="cam_ptz"', content)
 
     @patch("cameras.views._register_streams_with_go2rtc")
@@ -1941,7 +1943,7 @@ class PtzTemplateTests(TestCase):
         response = self.client.get("/cameras/")
         content = response.content.decode()
 
-        self.assertNotIn('class="ptz-controls"', content)
+        self.assertNotIn('class="ptz-controls', content)
         self.assertNotIn('class="ptz-btn"', content)
 
     @patch("cameras.views._register_streams_with_go2rtc")
@@ -3298,6 +3300,618 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         calls = self.driver.execute_script("return window.__talkCalls")
         self.assertNotIn('start', [c[0] for c in calls])
         self.assertIsNone(card.get_attribute('data-talk'))
+
+    def _open_ptz_page(self, home=None, return_home_ms=None, others=(), kiosk=None, list_ms=None,
+                       poll_ms=None, presets=None):
+        """Admin camera page with one PTZ camera ("hot1"): Hottub (picture) and Stairs (none).
+        Slot 1 fails to move. Returns the card. kiosk True: as on the wall display (window.BDHDisplay);
+        True or False: the hub's messages (bdh.on) are caught in window.__bdhOn[type] and also
+        delivered from window messages {bdh: 1, type}, as the SDK does. A threading.Event in
+        self.move_gates[slot] holds that move's answer until set. self.ptz_cam is the camera
+        dict the app reads (change it to change what Protect "has"); self.ptz_pending is what the
+        app says about a background read (True: under way), self.list_calls counts list requests."""
+        import io
+        from PIL import Image
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        buf = io.BytesIO()
+        Image.new('RGB', (64, 36), (40, 120, 200)).save(buf, 'JPEG')
+        presets = presets if presets is not None else [{'slot': 0, 'label': 'Hottub', 'hash': 'ab12', 'picture': True},
+                                                       {'slot': 1, 'label': 'Stairs', 'hash': '', 'picture': False}]
+        cam = {'name': 'Hot Tub', 'stream_name': 'test_cam', 'rtsp_url': 'rtsps://x', 'rtsp_url_low': '',
+               'camera_id': 'hot1', 'is_ptz': True, 'ptz_presets': len(presets), 'presets': presets, 'ptz_home': home}
+        self.ptz_cam = cam
+        extra = [{'name': name, 'stream_name': 'test_cam', 'rtsp_url': 'rtsps://x', 'rtsp_url_low': '',
+                  'camera_id': f'other{i}', 'is_ptz': False, 'ptz_presets': 0} for i, name in enumerate(others)]
+        cams = [{'id': '1', 'name': 'Test Site', 'host': '192.168.10.1', 'cameras': [cam] + extra}]
+        self.moves = []
+        self.move_gates = {}
+        self.ptz_pending = False
+        self.list_calls = 0
+
+        def running(cid):
+            self.list_calls += 1
+            return self.ptz_pending
+        self.addCleanup(lambda: [g.set() for g in self.move_gates.values()])
+
+        def goto(cid, slot):
+            self.moves.append(slot)
+            gate = self.move_gates.get(slot)
+            if gate:
+                gate.wait(10)
+            return slot == 0
+
+        for p in (
+            patch('cameras.policy.is_admin', return_value=True),
+            patch('cameras.config.protect_sites', return_value=[{'id': '1', 'host': '192.168.10.1'}]),
+            patch('cameras.views.get_protect_cameras', return_value=cams),
+            patch('cameras.protect_api.get_protect_cameras', return_value=cams),
+            patch('cameras.views._register_streams_with_go2rtc'),
+            patch('cameras.views._cached_poster', return_value=None),
+            patch('cameras.views.ptz_goto_preset', side_effect=goto),
+            patch('cameras.views.ptz_mod.picture', return_value=(buf.getvalue(), '"p1"')),
+            patch('cameras.views.ptz_mod.running', side_effect=running),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        init = ''
+        if return_home_ms:
+            init += f'window.__ptzReturnHomeMs = {int(return_home_ms)};'
+        if list_ms is not None:
+            init += f'window.__ptzListMs = {int(list_ms)};'
+        if poll_ms:
+            init += f'window.__ptzPollMs = {int(poll_ms)};'
+        if kiosk is not None:
+            init += ('window.BDHDisplay = {};' if kiosk else '') + (
+                'window.__bdhOn = {};'
+                'window.bdh = {on: (type, fn) => { window.__bdhOn[type] = fn;'
+                ' addEventListener("message", e => e.data && e.data.bdh === 1 && e.data.type === type && fn(e.data)); }};')
+        if init:
+            sid = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': init})['identifier']
+            self.addCleanup(self.driver.execute_cdp_cmd, 'Page.removeScriptToEvaluateOnNewDocument',
+                            {'identifier': sid})
+        django_cache.clear()
+        clear = ('Storage.clearDataForOrigin', {'origin': self.live_server_url, 'storageTypes': 'local_storage'})
+        self.driver.execute_cdp_cmd(*clear)
+        self.addCleanup(self.driver.execute_cdp_cmd, *clear)
+        self.driver.get(f'{self.live_server_url}/cameras/')
+        return WebDriverWait(self.driver, 10).until(
+            lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="hot1"]'))
+
+    def _pressed(self):
+        """Slots shown as where the camera is, per copy of the row (in the tile, under it)."""
+        return self.driver.execute_script("""
+            return [...document.querySelectorAll('.ptz-controls')].map(g =>
+                [...g.querySelectorAll('.ptz-btn[aria-pressed="true"]')].map(b => Number(b.dataset.slot)));
+        """)
+
+    def _tap_preset(self, slot):
+        self.driver.execute_script(
+            "document.querySelector('.ptz-card .ptz-btn[data-slot=\"' + arguments[0] + '\"]').click();", slot)
+
+    def test_ptz_highlight_follows_the_camera(self):
+        """The tapped preset lights up once the camera accepts; a refused move keeps the
+        old highlight and says so; after the return-home time it goes to home (none here)."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._open_ptz_page(home=None, return_home_ms=2500)
+        self.assertEqual(self._pressed(), [[], []], "nothing lit before any tap when home is no preset")
+        self._tap_preset(0)
+        WebDriverWait(self.driver, 5).until(lambda d: self._pressed() == [[0], [0]])
+        # On the grid the hub draws the notice (bdh.toast); in fullscreen, see below.
+        self.driver.execute_script(
+            "window.__toasts = []; window.bdh = window.bdh || {};"
+            "bdh.toast = (m, l) => { __toasts.push([m, l]); return true; };")
+        self._tap_preset(1)
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script("return window.__toasts.length"))
+        self.assertEqual(self.driver.execute_script("return window.__toasts"),
+                         [["Couldn't move the camera. Try again.", "error"]])
+        self.assertFalse(self._shown(self.driver.find_element('css selector', '.ptz-card'), '.ptz-toast'))
+        self.assertEqual(self._pressed(), [[0], [0]], "a refused move leaves the highlight where it was")
+        self.assertEqual(self.moves, [0, 1])
+        WebDriverWait(self.driver, 6).until(lambda d: self._pressed() == [[], []])
+
+    def test_ptz_home_preset_and_pictures_in_fullscreen(self):
+        """On load the preset at home is lit; it comes back there after the return-home time.
+        Fullscreen shows the saved picture from the app's endpoint, a number where there is none."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        card = self._open_ptz_page(home=1, return_home_ms=2500)
+        self.assertEqual(self._pressed(), [[1], [1]])
+        self._tap_preset(0)
+        WebDriverWait(self.driver, 5).until(lambda d: self._pressed() == [[0], [0]])
+        WebDriverWait(self.driver, 6).until(lambda d: self._pressed() == [[1], [1]])
+
+        self.assertIsNone(card.find_element(By.CSS_SELECTOR, '.ptz-btn[data-slot="0"] img').get_dom_attribute('src'),
+                          "pictures load only in fullscreen")
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        # Hidden by default: only "Views"; tapping it shows the cards without leaving fullscreen.
+        self.assertTrue(self._shown(card, '.ptz-views'))
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertTrue(self.driver.execute_script("return document.fullscreenElement === arguments[0];", card))
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script(
+            "const i = arguments[0].querySelector('.ptz-btn[data-slot=\"0\"] img');"
+            "return i.complete && i.naturalWidth === 64 && i.getClientRects().length > 0;", card))
+        src = card.find_element(By.CSS_SELECTOR, '.ptz-btn[data-slot="0"] img').get_attribute('src')
+        self.assertTrue(src.startswith(f'{self.live_server_url}/cameras/ptz/thumb/hot1/0/'), src)
+        self.assertTrue(self._shown(card, '.ptz-btn[data-slot="1"] .ptz-num'), "no picture: the number")
+        self.assertTrue(self._shown(card, '.ptz-head'))
+        self.assertEqual(card.find_element(By.CSS_SELECTOR, '.ptz-head').text.strip(), 'Point the camera at')
+
+        # A fullscreen tile hides the hub's notices, so a failed move says so on the tile.
+        self.driver.execute_script("bdh.toast = () => { throw new Error('hub toast used in fullscreen'); };")
+        card.find_element(By.CSS_SELECTOR, '.ptz-btn[data-slot="1"]').click()
+        WebDriverWait(self.driver, 5).until(lambda d: self._shown(card, '.ptz-toast.show'))
+        self.assertEqual(card.find_element(By.CSS_SELECTOR, '.ptz-toast').text, "Couldn't move the camera. Try again.")
+        self.assertEqual(self._pressed()[0], [1], "still lit where the camera is")
+
+    def test_ptz_chips_never_cover_the_name_at_desktop_widths(self):
+        """1280-1920 px with a long preset name: the chips stay inside the tile, clear of
+        the camera's name (moved above it when they don't fit beside it), and the long
+        name is cut with an ellipsis, not wrapped. Both as the hero tile and as an
+        ordinary tile (chips on hover)."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        long_name = 'Top of the World looking down the valley'
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        layouts = {
+            'hero': ['Backyard', 'Garage', 'Deck', 'Driveway'],             # PTZ camera is the hero tile
+            'tile': ['Doorbell', 'Backyard', 'Garage', 'Deck', 'Driveway'],  # the doorbell is (Sun Peaks)
+        }
+        for layout, others in layouts.items():
+            with patch('cameras.views._page_presets', return_value=[
+                    {'slot': i, 'number': i + 1, 'label': name, 'picture_url': ''}
+                    for i, name in enumerate(['Hottub', long_name, 'Stairs', 'Preset 4'])]):
+                card = self._open_ptz_page(others=others)
+            self.assertEqual('hero' in card.get_attribute('class'), layout == 'hero')
+            for width in (1280, 1440, 1680, 1920):
+                with self.subTest(layout=layout, width=width):
+                    self.driver.set_window_size(width, 1080)
+                    WebDriverWait(self.driver, 3).until(lambda d: d.execute_script(
+                        "return window.innerWidth <= arguments[0];", width))
+                    if layout == 'hero':
+                        # Hidden: one 48 px "Views" pill in the corner, clear of the name.
+                        self.driver.execute_script(
+                            "arguments[0].querySelector('.ptz-card').dataset.ptzState = 'hidden';"
+                            "arguments[0].dispatchEvent(new MouseEvent('mouseenter'));", card)
+                        WebDriverWait(self.driver, 3).until(lambda d: d.execute_script("""
+                            const card = arguments[0], r = e => card.querySelector(e).getBoundingClientRect();
+                            const c = card.getBoundingClientRect(), p = r('.ptz-card .ptz-views'), l = r('.cam-label');
+                            const inside = p.height >= 48 && p.left >= c.left && p.right <= c.right
+                                && p.top >= c.top && p.bottom <= c.bottom && c.right - p.right <= 20;
+                            const clear = p.right <= l.left || p.left >= l.right || p.bottom <= l.top || p.top >= l.bottom;
+                            return inside && clear;
+                        """, card), f'Views pill clipped or over the name at {width}px')
+                        self.driver.execute_script(
+                            "arguments[0].querySelector('.ptz-card').dataset.ptzState = 'shown';", card)
+                    ActionChains(self.driver).move_to_element(card).perform()
+                    self.driver.execute_script("arguments[0].dispatchEvent(new MouseEvent('mouseenter'));", card)
+                    WebDriverWait(self.driver, 3).until(lambda d: d.execute_script("""
+                        const card = arguments[0], r = e => card.querySelector(e).getBoundingClientRect();
+                        const c = card.getBoundingClientRect(), p = r('.ptz-card .ptz-list'), l = r('.cam-label');
+                        const inside = p.width > 0 && p.left >= c.left && p.right <= c.right
+                            && p.top >= c.top && p.bottom <= c.bottom;
+                        const clear = p.right <= l.left || p.left >= l.right || p.bottom <= l.top || p.top >= l.bottom;
+                        return inside && clear;
+                    """, card), f'{layout}: chips overlap the name or leave the tile at {width}px')
+                    text = self.driver.execute_script(
+                        "const t = arguments[0].querySelector('.ptz-card .ptz-btn[data-slot=\"1\"] .ptz-text');"
+                        "const s = getComputedStyle(t), b = t.closest('.ptz-btn');"
+                        "return [s.webkitLineClamp, t.getBoundingClientRect().height <= 2.6 * parseFloat(s.fontSize),"
+                        " t.getBoundingClientRect().height > 1.5 * parseFloat(s.fontSize),"
+                        " b.getBoundingClientRect().height >= 48, b.getAttribute('aria-label')];", card)
+                    self.assertEqual(text, ['2', True, True, True, long_name])
+                    self.assertFalse(self._shown(card, '.ptz-card .ptz-glyph') if layout == 'hero' else False,
+                                     'no crosshair on the hero row')
+
+    def test_ptz_views_toggle_is_kept_shared_and_reset_by_the_screensaver(self):
+        """Hero tile: hidden by default behind "Views". Showing it survives a reload and is the
+        same state in fullscreen; neither toggle opens or closes fullscreen; focus moves to the
+        other toggle. On the wall display the screensaver hides it again."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        others = ['Backyard', 'Garage', 'Deck', 'Driveway']
+        card = self._open_ptz_page(others=others, kiosk=True)
+        self.assertIn('hero', card.get_attribute('class'))
+        views = card.find_element(By.CSS_SELECTOR, '.ptz-views')
+        self.assertTrue(self._shown(card, '.ptz-views'))
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        self.assertEqual(views.get_attribute('aria-label'), 'Show camera views (2)')
+        self.assertEqual(views.get_attribute('aria-expanded'), 'false')
+
+        views.click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertFalse(self._shown(card, '.ptz-views'))
+        self.assertIsNone(self.driver.execute_script("return document.fullscreenElement;"))
+        self.assertTrue(self.driver.execute_script(
+            "return document.activeElement === arguments[0].querySelector('.ptz-hide-row');", card))
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem('cameras.ptzPresets.hot1');"),
+                         'shown')
+
+        self.driver.refresh()
+        card = WebDriverWait(self.driver, 10).until(
+            lambda d: d.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="hot1"]'))
+        WebDriverWait(self.driver, 5).until(lambda d: self._shown(card, '.ptz-body'))
+
+        # Fullscreen shows the same state; hiding there stays in fullscreen.
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        self.assertTrue(self._shown(card, '.ptz-hide-head'))
+        self.assertFalse(self._shown(card, '.ptz-hide-row'))
+        card.find_element(By.CSS_SELECTOR, '.ptz-hide-head').click()
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        self.assertTrue(self.driver.execute_script("return document.fullscreenElement === arguments[0];", card))
+        self.assertTrue(self.driver.execute_script(
+            "return document.activeElement === arguments[0].querySelector('.ptz-views');", card))
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertTrue(self.driver.execute_script("return document.fullscreenElement === arguments[0];", card))
+        self.driver.execute_script("return document.exitFullscreen();")
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script("return !document.fullscreenElement;"))
+        self.assertTrue(self._shown(card, '.ptz-body'), "the grid keeps what fullscreen chose")
+
+        # The wall's screensaver (the hub's {bdh: 1, type: 'screensaver'} message): every camera's
+        # saved state goes back to hidden, also cameras not on this page.
+        self.driver.execute_script("localStorage.setItem('cameras.ptzPresets.gone9', 'shown');"
+                                   "localStorage.setItem('other.key', 'shown');"
+                                   "window.postMessage({bdh: 1, type: 'screensaver', on: true}, '*');")
+        WebDriverWait(self.driver, 3).until(lambda d: not self._shown(card, '.ptz-body'))
+        self.assertTrue(self._shown(card, '.ptz-views'))
+        self.assertEqual(self.driver.execute_script(
+            "return ['cameras.ptzPresets.hot1', 'cameras.ptzPresets.gone9', 'other.key']"
+            ".map(k => localStorage.getItem(k));"), ['hidden', 'hidden', 'shown'])
+
+    def test_ptz_views_state_is_not_reset_off_the_wall(self):
+        """Phones and desktops keep their choice: only the kiosk listens for the screensaver."""
+        from selenium.webdriver.common.by import By
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        card = self._open_ptz_page(others=['Backyard', 'Garage', 'Deck', 'Driveway'], kiosk=False)
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertFalse(self.driver.execute_script("return 'screensaver' in window.__bdhOn;"))
+
+    def test_ptz_phone_landscape_fullscreen_fits_beside_the_arrows(self):
+        """844x390 fullscreen: "Views" and the shown presets stay on screen, 48 px tall, and
+        clear of the camera arrows and the camera name (they used to run off the top)."""
+        from selenium.webdriver.common.by import By
+
+        # An exact viewport: headless window sizes include browser chrome and a minimum size.
+        self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride',
+                                    {'width': 844, 'height': 390, 'deviceScaleFactor': 1, 'mobile': False})
+        self.addCleanup(self.driver.execute_cdp_cmd, 'Emulation.clearDeviceMetricsOverride', {})
+        card = self._open_ptz_page(others=['Backyard'])
+        self.assertEqual(self.driver.execute_script("return [innerWidth, innerHeight];"), [844, 390])
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        boxes = """
+            const card = arguments[0], box = e => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; },
+              r = s => { const e = card.querySelector(s); return e && e.getClientRects().length ? box(e) : null; };
+            const vis = [...card.querySelectorAll(arguments[1])].filter(e => e.getClientRects().length).map(box);
+            return {card: box(card), prev: r('.cam-fs-prev'), next: r('.cam-fs-next'), label: r('.cam-label'),
+                    close: r('.cam-fs-close'), vis};"""
+        hit = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+        for state, sel in (('hidden', '.ptz-views'), ('shown', '.ptz-controls')):
+            if state == 'shown':
+                card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+            m = self.driver.execute_script(boxes, card, sel)
+            self.assertGreaterEqual(m['next'][1] - m['close'][3], 8, "next arrow and close need a gap")
+            self.assertTrue(m['vis'], state)
+            for b in m['vis']:
+                c = m['card']
+                self.assertTrue(c[0] <= b[0] and c[1] <= b[1] and b[2] <= c[2] and b[3] <= c[3], (state, b, c))
+                for other in ('prev', 'next', 'label'):
+                    self.assertIsNotNone(m[other], other)
+                    self.assertFalse(hit(b, m[other]), (state, other, b, m[other]))
+        sizes = self.driver.execute_script(
+            "return [...arguments[0].querySelectorAll('.ptz-btn, .ptz-hide-head')]"
+            ".filter(e => e.getClientRects().length).map(e => e.getBoundingClientRect().height);", card)
+        self.assertGreaterEqual(len(sizes), 2)
+        self.assertTrue(all(h >= 48 for h in sizes), sizes)
+        widths = self.driver.execute_script(
+            "return [...arguments[0].querySelectorAll('.ptz-btn')].filter(e => e.getClientRects().length)"
+            ".map(e => Math.round(e.getBoundingClientRect().width));", card)
+        self.assertGreater(len(set(widths)), 1, f"chips as wide as their names, not equal boxes: {widths}")
+        self.assertFalse(self._shown(card, '.ptz-glyph'), "no crosshair on the landscape chips")
+
+    def _btn(self, slot):
+        return self.driver.execute_script(
+            "const b = document.querySelector('.ptz-card .ptz-btn[data-slot=\"' + arguments[0] + '\"]');"
+            "return {pending: b.classList.contains('pending'), spinning: b.classList.contains('spinning'),"
+            " width: b.offsetWidth, rowTop: b.offsetTop, nameOpacity: getComputedStyle(b.querySelector('.ptz-name')).opacity,"
+            " textColor: getComputedStyle(b.querySelector('.ptz-text')).color,"
+            " ring: getComputedStyle(b, '::after').animationName};", slot)
+
+    def test_ptz_moves_go_one_at_a_time(self):
+        """Pressed look at once, spinner only after 250 ms without moving anything; a tap while a
+        move is on its way waits for it; the accepted move lights up even when the next is refused."""
+        import time as _time
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1280, 900)
+        self._open_ptz_page(others=['Backyard', 'Garage', 'Deck', 'Driveway'])
+        self.driver.execute_script(
+            "document.querySelector('.ptz-card .ptz-views').click();"
+            "window.__toasts = []; window.bdh = window.bdh || {};"
+            "bdh.toast = (m, l) => { __toasts.push([m, l]); return true; };")
+        before = self._btn(0)
+        gate = self.move_gates[0] = threading.Event()
+        self._tap_preset(0)
+        now = self._btn(0)
+        self.assertEqual((now['pending'], now['spinning']), (True, False), "pressed at once, no spinner yet")
+        _time.sleep(0.45)
+        spin = self._btn(0)
+        self.assertTrue(spin['spinning'])
+        self.assertEqual((spin['width'], spin['rowTop']), (before['width'], before['rowTop']),
+                         "the spinner changes neither the chip's width nor the row")
+        self.assertEqual(spin['ring'], 'ptz-spin', "an amber ring runs round the chip")
+        self.assertEqual((spin['nameOpacity'], spin['textColor']), (before['nameOpacity'], before['textColor']),
+                         "the name keeps its full contrast while the camera moves")
+        self.assertEqual(spin['nameOpacity'], '1')
+        self._tap_preset(0)
+        self.assertTrue(self._btn(0)['spinning'], "tapping it again keeps the spinner")
+
+        self._tap_preset(1)
+        _time.sleep(0.4)
+        self.assertEqual(self.moves, [0], "waits for the move on its way")
+        self.assertTrue(self._btn(1)['pending'])
+        self.assertEqual(self._pressed(), [[], []], "nothing lit before the camera accepts")
+        gate.set()
+        WebDriverWait(self.driver, 5).until(lambda d: self.driver.execute_script("return window.__toasts.length"))
+        self.assertEqual(self.moves, [0, 1])
+        self.assertEqual(self.driver.execute_script("return window.__toasts"),
+                         [["Couldn't move the camera. Try again.", "error"]])
+        self.assertEqual(self._pressed(), [[0], [0]], "the accepted move stays lit when the next is refused")
+        for slot in (0, 1):
+            self.assertEqual((self._btn(slot)['pending'], self._btn(slot)['spinning']), (False, False))
+
+    def test_ptz_sun_peaks_layout(self):
+        """As at Sun Peaks: the PTZ camera is an ordinary tile, the doorbell the hero. Desktop
+        hover shows its chips (with the crosshair), no "Views" on the tile; fullscreen follows the
+        saved state; a touch screen (hover: none) never shows the hover chips."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        card = self._open_ptz_page(others=['Doorbell', 'Backyard', 'Garage', 'Deck', 'Driveway'])
+        self.assertNotIn('hero', card.get_attribute('class'))
+        self.assertFalse(self._shown(card, '.ptz-views'))
+        self.assertFalse(self._shown(card, '.ptz-card .ptz-list'))
+
+        # A touch (headless Chrome reports hover: none, as the wall and phones do): no chips.
+        self.driver.execute_cdp_cmd('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+        self.addCleanup(self.driver.execute_cdp_cmd, 'Emulation.setTouchEmulationEnabled', {'enabled': False})
+        r = self.driver.execute_script("const b = arguments[0].getBoundingClientRect();"
+                                       "return [b.left + b.width / 2, b.top + 20];", card)
+        point = [{'x': r[0], 'y': r[1]}]
+        self.driver.execute_cdp_cmd('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': point})
+        self.assertFalse(self._shown(card, '.ptz-card .ptz-list'), "no hover chips from a touch")
+        self.driver.execute_cdp_cmd('Input.dispatchTouchEvent', {'type': 'touchCancel', 'touchPoints': []})
+        self.assertFalse(self.driver.execute_script(
+            "return document.documentElement.classList.contains('ptz-hover');"))
+        self.driver.execute_cdp_cmd('Emulation.setTouchEmulationEnabled', {'enabled': False})
+
+        # A mouse: hover chips with the crosshair, still no "Views".
+        ActionChains(self.driver).move_to_element(card).perform()
+        WebDriverWait(self.driver, 3).until(lambda d: self._shown(card, '.ptz-card .ptz-list'))
+        self.assertTrue(self._shown(card, '.ptz-card .ptz-btn .ptz-glyph'), "standalone chips keep the crosshair")
+        self.assertFalse(self._shown(card, '.ptz-views'))
+
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        self.assertTrue(self._shown(card, '.ptz-views'), "saved state: hidden")
+        self.assertFalse(self._shown(card, '.ptz-body'))
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        self.assertTrue(self._shown(card, '.ptz-body'))
+        self.assertFalse(self._shown(card, '.ptz-glyph'), "no crosshair on the cards")
+        self.driver.execute_script("return document.exitFullscreen();")
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script("return !document.fullscreenElement;"))
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem('cameras.ptzPresets.hot1');"), 'shown')
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        self.assertTrue(self._shown(card, '.ptz-body'), "fullscreen again: still shown")
+        self.driver.execute_script("return document.exitFullscreen();")
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script("return !document.fullscreenElement;"))
+
+    def test_ptz_fullscreen_from_a_stacked_hero(self):
+        """1280 px with long names stacks the chips above the name on the grid; fullscreen has
+        its own layout (cards 24 px from the edge), not the grid's stacking."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1280, 900)
+        names = ['Hottub and the deck stairs', 'Top of the World looking down the valley',
+                 'Stairs down to the road', 'The parking lot by the gate']
+        card = self._open_ptz_page(others=['Backyard', 'Garage', 'Deck', 'Driveway'], presets=[
+            {'slot': i, 'label': n, 'hash': '', 'picture': False} for i, n in enumerate(names)])
+        self.assertIn('hero', card.get_attribute('class'))
+        card.find_element(By.CSS_SELECTOR, '.ptz-card .ptz-views').click()
+        WebDriverWait(self.driver, 3).until(lambda d: 'ptz-stack' in card.get_attribute('class'))
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        WebDriverWait(self.driver, 3).until(lambda d: 'ptz-stack' not in card.get_attribute('class'))
+        gap = self.driver.execute_script(
+            "const c = arguments[0].getBoundingClientRect(), p = arguments[0].querySelector('.ptz-card').getBoundingClientRect();"
+            "return [Math.round(c.right - p.right), Math.round(c.bottom - p.bottom)];", card)
+        self.assertTrue(16 <= gap[0] <= 32, gap)
+        self.assertTrue(self._shown(card, '.ptz-head'))
+        self.driver.execute_script("return document.exitFullscreen();")
+        WebDriverWait(self.driver, 5).until(lambda d: 'ptz-stack' in card.get_attribute('class'))
+
+    def test_ptz_open_page_picks_up_new_pictures_and_names(self):
+        """A page left open: showing the row or opening fullscreen asks for the list again, so a
+        re-saved picture (same hash, new version), a new hash and a new name all show."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        card = self._open_ptz_page(others=['Backyard', 'Garage', 'Deck', 'Driveway'], list_ms=0)
+        img = "return arguments[0].querySelector('.ptz-card .ptz-btn[data-slot=\"0\"] img').dataset.src;"
+        src = "return arguments[0].querySelector('.ptz-card .ptz-btn[data-slot=\"0\"] img').getAttribute('src');"
+        self.assertTrue(self.driver.execute_script(img, card).endswith('?v=ab12'))
+        preset = self.ptz_cam['presets'][0]
+
+        preset['version'] = 'v1'  # Protect's ETag gave new bytes, same hash
+        card.find_element(By.CSS_SELECTOR, '.ptz-card .ptz-views').click()
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script(img, card).endswith('?v=v1'))
+
+        preset.update(hash='cd34', version='v2')  # re-saved with a new hash
+        seen = self._watch_fullscreen()
+        card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
+        self._wait_fullscreen_handled(seen, card)
+        WebDriverWait(self.driver, 5).until(lambda d: (d.execute_script(src, card) or '').endswith('?v=v2'))
+
+        preset['label'] = 'Hot tub deck'  # renamed
+        card.find_element(By.CSS_SELECTOR, '.ptz-hide-head').click()
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        WebDriverWait(self.driver, 5).until(lambda d: card.find_element(
+            By.CSS_SELECTOR, '.ptz-card .ptz-btn[data-slot="0"]').get_attribute('aria-label') == 'Hot tub deck')
+        self.assertEqual(card.find_element(By.CSS_SELECTOR, '.ptz-card .ptz-btn[data-slot="0"] .ptz-text')
+                         .get_attribute('textContent'), 'Hot tub deck')
+
+    def test_ptz_reopen_shows_the_read_that_ends_afterwards(self):
+        """Reopening asks for the list while the app is still reading Protect: the answer is the
+        old list plus "pending", and the page asks again until the read is done. The data changes
+        only AFTER the reopen, so the new picture can only come from that follow-up."""
+        import time as _time
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        card = self._open_ptz_page(others=['Backyard', 'Garage', 'Deck', 'Driveway'], list_ms=0, poll_ms=300)
+        img = "return arguments[0].querySelector('.ptz-card .ptz-btn[data-slot=\"0\"] img').dataset.src;"
+        self.ptz_pending = True
+        card.find_element(By.CSS_SELECTOR, '.ptz-card .ptz-views').click()
+        WebDriverWait(self.driver, 5).until(lambda d: self.list_calls >= 2)  # the reopen, then a follow-up
+        self.assertTrue(self.driver.execute_script(img, card).endswith('?v=ab12'), "still the old list")
+
+        self.ptz_cam['presets'][0].update(hash='cd34', version='v2')  # the read finishes
+        self.ptz_pending = False
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script(img, card).endswith('?v=v2'))
+        calls = self.list_calls
+        _time.sleep(1)
+        self.assertEqual(self.list_calls, calls, "no more asking once the read is done")
+
+        # Hidden again while a read is under way: no asking in the background.
+        self.ptz_pending = True
+        card.find_element(By.CSS_SELECTOR, '.ptz-hide-row').click()
+        card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+        WebDriverWait(self.driver, 5).until(lambda d: self.list_calls > calls)
+        card.find_element(By.CSS_SELECTOR, '.ptz-hide-row').click()
+        _time.sleep(0.8)
+        calls = self.list_calls
+        _time.sleep(1)
+        self.assertEqual(self.list_calls, calls, "stops while hidden")
+
+    def _rows(self):
+        """Per copy of the row (tile, under the tile): [(slot, label, number shown)], and whether it's empty."""
+        return self.driver.execute_script("""
+            return [...document.querySelectorAll('.ptz-controls[data-camera-id="hot1"]')].map(g => ({
+                empty: g.classList.contains('ptz-empty'),
+                views: (g.querySelector('.ptz-views') || {getAttribute: () => null}).getAttribute('aria-label'),
+                btns: [...g.querySelectorAll('.ptz-list .ptz-btn')].map(b => [Number(b.dataset.slot),
+                    b.getAttribute('aria-label'), (b.querySelector('.ptz-num') || {}).textContent || null])}));
+        """)
+
+    def test_ptz_open_page_row_follows_the_slot_list(self):
+        """The row is rebuilt to the returned slots: "Preset 1..4" (no account yet) to Protect's
+        sparse slots, a deleted slot, a reused slot (new name and picture, same button), and an
+        empty list (no row, no "Views"). New buttons move the camera like the others."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        orig = self.driver.get_window_size()
+        self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
+        self.driver.set_window_size(1920, 1080)
+        fallback = [{'slot': i, 'label': f'Preset {i + 1}', 'hash': '', 'picture': False} for i in range(4)]
+        card = self._open_ptz_page(others=['Backyard', 'Garage', 'Deck', 'Driveway'], list_ms=0, presets=fallback)
+        self.assertEqual(self._rows()[0]['views'], 'Show camera views (4)')
+
+        def reopen(presets):
+            self.ptz_cam['presets'][:] = presets
+            calls = self.list_calls
+            if self._shown(card, '.ptz-hide-row'):
+                card.find_element(By.CSS_SELECTOR, '.ptz-hide-row').click()
+            card.find_element(By.CSS_SELECTOR, '.ptz-views').click()
+            WebDriverWait(self.driver, 5).until(lambda d: self.list_calls > calls)
+
+        sparse = [{'slot': 0, 'label': 'Hottub', 'hash': 'ab12', 'picture': True},
+                  {'slot': 2, 'label': 'Stairs', 'hash': '', 'picture': False},
+                  {'slot': 5, 'label': 'Deck', 'hash': 'ef56', 'picture': True}]
+        reopen(sparse)
+        want = [(0, 'Hottub', '1'), (2, 'Stairs', '3'), (5, 'Deck', '6')]
+        WebDriverWait(self.driver, 5).until(lambda d: [tuple(b) for b in self._rows()[0]['btns']] == want)
+        rows = self._rows()
+        self.assertEqual([[tuple(b)[:2] for b in r['btns']] for r in rows], [[w[:2] for w in want]] * len(rows),
+                         "tile and phone copies both follow")
+        self.assertEqual(rows[0]['views'], 'Show camera views (3)')
+        self.assertTrue(self._shown(card, '.ptz-hide-row'), "the hide chevron stays first")
+        self.assertEqual(self.driver.execute_script(
+            "return arguments[0].querySelector('.ptz-card .ptz-list').firstElementChild.className;", card),
+            'ptz-toggle ptz-hide ptz-hide-row')
+        self.driver.execute_script(
+            "arguments[0].querySelector('.ptz-card .ptz-btn[data-slot=\"5\"]').click();", card)
+        WebDriverWait(self.driver, 5).until(lambda d: self.moves == [5])
+        self.driver.execute_script(
+            "arguments[0].querySelector('.ptz-card .ptz-btn[data-slot=\"0\"]').dataset.mark = 'same';", card)
+
+        reopen(sparse[:2])  # slot 5 deleted in Protect
+        WebDriverWait(self.driver, 5).until(lambda d: [b[0] for b in self._rows()[0]['btns']] == [0, 2])
+
+        reopen([{'slot': 0, 'label': 'Front deck', 'hash': '9a9a', 'picture': True, 'version': 'r1'}])  # slot reused
+        WebDriverWait(self.driver, 5).until(lambda d: [tuple(b)[:2] for b in self._rows()[0]['btns']] == [(0, 'Front deck')])
+        reused = card.find_element(By.CSS_SELECTOR, '.ptz-card .ptz-btn[data-slot="0"]')
+        self.assertEqual(reused.get_attribute('data-mark'), 'same', "the same button, updated")
+        self.assertTrue(self.driver.execute_script(
+            "return arguments[0].querySelector('img').dataset.src;", reused).endswith('?v=r1'))
+
+        reopen([])
+        WebDriverWait(self.driver, 5).until(lambda d: all(r['empty'] for r in self._rows()))
+        self.assertEqual([r['btns'] for r in self._rows()], [[]] * len(self._rows()))
+        self.assertFalse(self._shown(card, '.ptz-views'), "no presets: no Views")
+        self.assertFalse(self._shown(card, '.ptz-controls'))
+
+    def test_ptz_hover_chips_only_after_a_mouse(self):
+        """The hover-chip class comes only from a mouse pointer; touch and pen never set it."""
+        self._open_ptz_page(others=['Doorbell', 'Backyard'])
+        has = "return document.documentElement.classList.contains('ptz-hover');"
+        move = "document.dispatchEvent(new PointerEvent('pointermove', {pointerType: arguments[0], bubbles: true}));"
+        self.assertFalse(self.driver.execute_script(has), "not from the screen's media features")
+        for kind in ('touch', 'pen', ''):
+            self.driver.execute_script(move, kind)
+            self.assertFalse(self.driver.execute_script(has), kind)
+        self.driver.execute_script(move, 'mouse')
+        self.assertTrue(self.driver.execute_script(has))
 
     def _open_unlock_page(self):
         """Admin camera page in fullscreen on door1, mapped to a door; returns (card, unlock mock)."""
@@ -6064,15 +6678,17 @@ class HubFrameLayoutTests(SimpleTestCase):
 
 from . import policy as policy_mod  # noqa: E402
 
+GUEST_PRESETS = [{"slot": 0, "label": "Hottub", "hash": "ab12", "picture": True},
+                 {"slot": 1, "label": "Preset 2", "hash": "cd34", "picture": False}]
 GUEST_SITES = [
     {"id": "1", "name": "Home", "ok": True, "cameras": [
         {"camera_id": "pub", "name": "Porch", "stream_name": "porch", "rtsp_url": "rtsps://x",
-         "is_ptz": True, "ptz_presets": 2, "has_mic": True, "has_speaker": True,
+         "is_ptz": True, "ptz_presets": 2, "has_mic": True, "has_speaker": True, "presets": GUEST_PRESETS,
          "talkback": {"url": "rtp://1.2.3.4:7004", "codec": "opus", "rate": 24000}},
         {"camera_id": "shed", "name": "Shed", "stream_name": "shed", "rtsp_url": "rtsps://x"}]},
     {"id": "2", "name": "Cabin", "ok": True, "cameras": [
         {"camera_id": "priv", "name": "Cabin Door", "stream_name": "cabin_door", "rtsp_url": "rtsps://x",
-         "is_ptz": True, "ptz_presets": 2, "has_speaker": True,
+         "is_ptz": True, "ptz_presets": 2, "has_speaker": True, "presets": GUEST_PRESETS,
          "talkback": {"url": "rtp://1.2.3.5:7004", "codec": "opus", "rate": 24000}}]},
 ]
 
@@ -6192,6 +6808,7 @@ class GuestEndpointTests(GuestTestCase):
             _ev(f"ev_{camera_id}", ["person"], minutes_ago=5, camera_id=camera_id, thumb=b"jpg")
         for target, kw in (
             ("cameras.views.ptz_goto_preset", {"return_value": True}),
+            ("cameras.views.ptz_mod.picture", {"return_value": (b"jpg", '"e1"')}),
             ("cameras.views.refresh_talkback", {"side_effect": self._camera}),
             ("cameras.views._sync_streams", {}),
             ("cameras.frames.live_get", {"return_value": b"img"}),
@@ -6267,6 +6884,8 @@ class GuestEndpointTests(GuestTestCase):
         "camera_talk_prepare": lambda self, cid: self.client.post(
             f"/cameras/api/talk/prepare/?camera={cid}").status_code,
         "ptz_goto": _ptz,
+        "ptz_thumb": lambda self, cid: self.client.get(f"/cameras/ptz/thumb/{cid}/0/").status_code,
+        "ptz_presets": lambda self, cid: self.client.get(f"/cameras/ptz/presets/{cid}/").status_code,
         "camera_watch_ws": _watch,
         "camera_talk_ws": _talk,
     }
@@ -6355,6 +6974,8 @@ class GuestEndpointTests(GuestTestCase):
         self.assertEqual(self.ROUTES["camera_talk_prepare"](self, "pub"), 404)
         self.assertEqual(self._talk("pub"), 404)
         self.assertEqual(self._ptz("pub"), 403)
+        self.assertEqual(self.ROUTES["ptz_thumb"](self, "pub"), 403)
+        self.assertEqual(self.ROUTES["ptz_presets"](self, "pub"), 403)
         self.refresh_talkback.assert_not_called()
         self.ptz_goto_preset.assert_not_called()
         resp = self.client.get("/cameras/")
@@ -8489,3 +9110,777 @@ class PopupRetrySurvivesEveryFailureTests(unittest.TestCase):
         text = "\n".join(logs.output)
         self.assertIn("BrokerError", text)
         self.assertNotIn("RemoteDisconnected", text)
+
+
+# --- PTZ presets: names, home match, saved pictures (cameras/ptz.py) ---
+
+from concurrent.futures import Future as _Future  # noqa: E402
+from . import ptz as ptz_mod  # noqa: E402
+
+PTZ_RAW = [  # Sun Peaks "Hot Tub", trimmed (GET /proxy/protect/api/cameras/<id>/ptz/preset)
+    {"id": "p2", "slot": 2, "name": "Stairs", "ptz": {"pan": 26262, "tilt": 9464, "zoom": 730},
+     "snapshot": "/cameras/cam1/ptz/snapshot/2?hash=1fa60aca64270dadd8d978d50449221e"},
+    {"id": "p0", "slot": 0, "name": "Hottub", "ptz": {"pan": 17385, "tilt": 10582, "zoom": 0},
+     "snapshot": "/cameras/cam1/ptz/snapshot/0?hash=19d830f8572b011ca3d037def35a9f93"},
+    {"id": "p1", "slot": 1, "name": "Top of the World", "ptz": {"pan": 14818, "tilt": 8188, "zoom": 730},
+     "snapshot": "/cameras/cam1/ptz/snapshot/1?hash=62a1eb3557cafaf0fd0cd6674797d21f"},
+    {"id": "p3", "slot": 3, "name": "Preset", "ptz": {"pan": 26262, "tilt": 9464, "zoom": 0},
+     "snapshot": "/cameras/cam1/ptz/snapshot/3?hash=1b1f22291145b16e1fc2ba13461d824e"},
+]
+PTZ_HOME = {"slot": -1, "name": "HomeView", "ptz": {"pan": 16479, "tilt": 11373, "zoom": 0}}
+
+
+class PtzParseTests(SimpleTestCase):
+    def test_labels(self):
+        cases = [("Hottub", 0, "Hottub"), ("Preset", 3, "Preset 4"), ("preset", 0, "Preset 1"),
+                 ("Preset 7", 1, "Preset 7"), ("Preset  ", 4, "Preset 5"), ("PRESET", 2, "Preset 3"), ("", 2, "Preset 3"), (None, 0, "Preset 1"),
+                 ("  ", 0, "Preset 1"), ("Preset of the deck", 0, "Preset of the deck"),
+                 ("top of the WORLD", 0, "top of the WORLD")]
+        for name, slot, want in cases:
+            with self.subTest(name=name):
+                self.assertEqual(ptz_mod.label(name, slot), want)
+
+    def test_parse_real_list(self):
+        presets = ptz_mod.parse(PTZ_RAW)
+        self.assertEqual([p["slot"] for p in presets], [0, 1, 2, 3])
+        self.assertEqual([p["label"] for p in presets], ["Hottub", "Top of the World", "Stairs", "Preset 4"])
+        self.assertEqual(presets[0]["hash"], "19d830f8572b011ca3d037def35a9f93")
+        self.assertEqual(presets[1]["pos"], (14818, 8188, 730))
+
+    def test_parse_drops_junk(self):
+        raw = [{"slot": 1, "name": "A"}, {"slot": 1, "name": "dup"}, {"slot": -1, "name": "HomeView"},
+               {"slot": True, "name": "bool"}, {"slot": "2", "name": "str"}, {"name": "no slot"},
+               "junk", None, {"slot": 0, "name": "B", "snapshot": "/x?hash=../../etc"}]
+        presets = ptz_mod.parse(raw)
+        self.assertEqual([(p["slot"], p["label"]) for p in presets], [(0, "B"), (1, "A")])
+        self.assertEqual(presets[0]["hash"], "", "a hash that isn't hex is ignored")
+        for bad in (None, {}, "x", 3):
+            self.assertEqual(ptz_mod.parse(bad), [])
+
+    def test_fallback(self):
+        self.assertEqual([p["label"] for p in ptz_mod.fallback()], ["Preset 1", "Preset 2", "Preset 3", "Preset 4"])
+        self.assertEqual(ptz_mod.fallback(1), [{"slot": 0, "label": "Preset 1", "hash": ""}])
+        self.assertEqual(ptz_mod.fallback(0), [])
+
+    def test_home_slot(self):
+        presets = ptz_mod.parse(PTZ_RAW)
+        self.assertIsNone(ptz_mod.home_slot(presets, PTZ_HOME), "Sun Peaks' home is no preset")
+        near = {"ptz": {"pan": 14818 + ptz_mod.HOME_TOLERANCE, "tilt": 8188 - 5, "zoom": 730}}
+        self.assertEqual(ptz_mod.home_slot(presets, near), 1)
+        off = {"ptz": {"pan": 14818 + ptz_mod.HOME_TOLERANCE + 1, "tilt": 8188, "zoom": 730}}
+        self.assertIsNone(ptz_mod.home_slot(presets, off))
+        zoomed = {"ptz": {"pan": 26262, "tilt": 9464, "zoom": 0}}
+        self.assertEqual(ptz_mod.home_slot(presets, zoomed), 3, "zoom tells slots 2 and 3 apart")
+        for bad in (None, {}, {"ptz": None}, {"ptz": {"pan": "x"}}, []):
+            self.assertIsNone(ptz_mod.home_slot(presets, bad))
+
+
+import re  # noqa: E402
+import threading  # noqa: E402
+
+H0 = "19d830f8572b011ca3d037def35a9f93"  # Sun Peaks Hot Tub slot 0
+
+
+def _v(data):
+    import hashlib
+    return hashlib.sha1(data).hexdigest()[:12]
+
+
+class _FakeWorker:
+    """Runs submitted coroutines at once, on a fresh loop."""
+
+    def __init__(self, client=None, ready=True):
+        self.ready = ready
+        self.client = client if client is not None else object()
+
+    def submit(self, coro_fn):
+        fut = _Future()
+        try:
+            fut.set_result(asyncio.run(coro_fn(self.client)))
+        except Exception as err:
+            fut.set_exception(err)
+        return fut
+
+
+class _LoopWorker:
+    """Like the events worker: a loop on its own thread; submit() gives a concurrent Future."""
+
+    def __init__(self, client):
+        self.ready = True
+        self.client = client
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    def submit(self, coro_fn):
+        return asyncio.run_coroutine_threadsafe(coro_fn(self.client), self.loop)
+
+    def close(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(2)
+
+
+def _ptz_tmp(test):
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    p = patch.dict("os.environ", {"BDH_DATA_DIR": tmp.name})
+    p.start()
+    test.addCleanup(p.stop)
+    ptz_mod._lists.clear()
+    test.addCleanup(ptz_mod._lists.clear)
+    return os.path.join(tmp.name, "ptz")
+
+
+class PtzRefreshTests(SimpleTestCase):
+    """The background read: list, home, pictures (missing, re-saved, gone), bounds, pruning."""
+
+    HOST = "10.0.0.1"
+
+    def setUp(self):
+        self.dir = _ptz_tmp(self)
+        self.raw = json.loads(json.dumps(PTZ_RAW))
+        self.home = PTZ_HOME
+        self.list_error = None
+        self.api_calls = []
+        self.protect = {0: ('W/"0"', b"pic-0"), 1: ('W/"1"', b"pic-1"), 3: ('W/"3"', b"pic-3")}
+        self.asked = []    # (slot, etag sent)
+        self.slow = set()  # slots whose picture never comes
+
+        async def api(path):
+            self.api_calls.append(path)
+            if self.list_error:
+                raise self.list_error
+            return self.raw if path.endswith("/preset") else self.home
+        self.client = MagicMock()
+        self.client.api_request = AsyncMock(side_effect=api)
+        self.worker = _FakeWorker(self.client)
+        p = patch.object(ev_mod, "_workers", {self.HOST: self.worker})
+        p.start()
+        self.addCleanup(p.stop)
+
+        async def fetch(client, host, camera_id, slot, etag):
+            self.asked.append((slot, etag))
+            if slot in self.slow:
+                await asyncio.sleep(5)
+            if slot not in self.protect:
+                return 404, None, None
+            now_etag, data = self.protect[slot]
+            if etag and etag == now_etag:
+                return 304, etag, None
+            return 200, now_etag, data
+        p = patch.object(ptz_mod, "_fetch_picture", fetch)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def refresh(self):
+        return ptz_mod.refresh(self.HOST, "cam1")
+
+    def presets(self):
+        return ptz_mod.current(self.HOST, "cam1")[0]
+
+    def version(self, slot):
+        return next(p["version"] for p in self.presets() if p["slot"] == slot)
+
+    def age(self, slot, hash_):
+        meta = ptz_mod._meta_path("cam1", slot, hash_)
+        m = json.loads(meta.read_text())
+        m["checked"] -= ptz_mod.REVALIDATE_S + 1
+        meta.write_text(json.dumps(m))
+
+    def set_hash(self, slot, h):
+        for p in self.raw:
+            if p["slot"] == slot:
+                p["snapshot"] = f"/cameras/cam1/ptz/snapshot/{slot}?hash={h}"
+
+    def files(self, slot=None):
+        if not os.path.isdir(self.dir):
+            return []
+        prefix = "cam1_" if slot is None else f"cam1_{slot}_"
+        return sorted(f for f in os.listdir(self.dir) if f.startswith(prefix))
+
+    def test_reads_names_home_and_pictures(self):
+        self.assertTrue(self.refresh())
+        presets = self.presets()
+        self.assertEqual([(p["slot"], p["label"], p["picture"]) for p in presets],
+                         [(0, "Hottub", True), (1, "Top of the World", True), (2, "Stairs", False), (3, "Preset 4", True)])
+        self.assertEqual(presets[0]["version"], _v(b"pic-0"))
+        self.assertEqual(presets[2]["version"], "")
+        self.assertNotIn("pos", presets[0])
+        self.assertIsNone(ptz_mod.current(self.HOST, "cam1")[1], "Sun Peaks' home is no preset")
+        self.assertEqual(sorted(self.asked), [(0, ""), (1, ""), (2, ""), (3, "")])
+        self.assertEqual(ptz_mod.picture("cam1", 0, H0)[0], b"pic-0")
+        self.assertEqual(self.client.api_request.await_count, 2, "list + home, on the worker's session")
+
+    def test_fresh_pictures_are_not_asked_again(self):
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.asked[4:], [(2, "")], "only the one without a picture")
+
+    def test_same_hash_new_etag_gets_a_new_version(self):
+        """A re-save that keeps the hash still shows up: the ETag check catches it."""
+        self.refresh()
+        old = self.version(0)
+        self.protect[0] = ('W/"0b"', b"pic-0b")
+        self.refresh()
+        self.assertEqual(self.version(0), old, "not due yet")
+        self.age(0, H0)
+        self.refresh()
+        self.assertIn((0, 'W/"0"'), self.asked, "revalidates with the stored ETag")
+        self.assertEqual(self.version(0), _v(b"pic-0b"))
+        self.assertNotEqual(self.version(0), old)
+        self.assertEqual(ptz_mod.picture("cam1", 0, H0)[0], b"pic-0b")
+        self.age(0, H0)
+        self.refresh()
+        self.assertIn((0, 'W/"0b"'), self.asked, "and the new ETag is what's sent next time")
+
+    def test_unchanged_picture_answers_304_and_is_kept(self):
+        self.refresh()
+        old = self.version(0)
+        self.age(0, H0)
+        self.refresh()
+        self.assertIn((0, 'W/"0"'), self.asked)
+        self.assertEqual(self.version(0), old)
+        n = len([a for a in self.asked if a[0] == 0])
+        self.refresh()
+        self.assertEqual(len([a for a in self.asked if a[0] == 0]), n, "a 304 counts as a fresh check")
+
+    def test_new_hash_fetches_at_once_and_drops_the_old_picture(self):
+        self.refresh()
+        old = self.version(0)
+        self.set_hash(0, "aa11")
+        self.protect[0] = ('W/"0c"', b"pic-0c")
+        self.refresh()
+        self.assertEqual(self.asked[-4:].count((0, "")), 1, "no waiting for REVALIDATE_S when the hash changed")
+        self.assertEqual(self.presets()[0]["hash"], "aa11")
+        self.assertNotEqual(self.version(0), old)
+        self.assertEqual(self.files(0), ["cam1_0_aa11.jpg", "cam1_0_aa11.json"])
+
+    def test_preset_gone_from_the_list_drops_its_picture(self):
+        self.refresh()
+        self.assertTrue(self.files(1))
+        self.raw = [p for p in self.raw if p["slot"] != 1]
+        self.refresh()
+        self.assertEqual([p["slot"] for p in self.presets()], [0, 2, 3])
+        self.assertEqual(self.files(1), [])
+        self.assertTrue(self.files(3))
+
+    def test_picture_gone_in_protect(self):
+        self.refresh()
+        self.age(0, H0)
+        del self.protect[0]
+        self.refresh()
+        self.assertFalse(self.presets()[0]["picture"])
+        self.assertEqual(self.files(0), [])
+
+    def test_protect_errors_keep_what_is_stored(self):
+        self.refresh()
+        old = self.version(0)
+        self.age(0, H0)
+
+        async def boom(*a):
+            raise RuntimeError("NVR down")
+        with patch.object(ptz_mod, "_fetch_picture", boom), self.assertLogs("cameras.ptz", "WARNING"):
+            self.assertTrue(self.refresh())
+        self.assertEqual((self.presets()[0]["picture"], self.version(0)), (True, old))
+        self.assertFalse(self.presets()[2]["picture"], "nothing stored, nothing shown")
+
+    def test_failed_list_keeps_the_last_list(self):
+        self.refresh()
+        good = self.presets()
+        self.list_error = RuntimeError("rate limited")
+        with self.assertLogs("cameras.ptz", "WARNING"):
+            self.assertFalse(self.refresh())
+        self.assertEqual(self.presets(), good)
+        self.assertTrue(self.files(0))
+
+    def test_a_slow_picture_never_holds_up_the_others(self):
+        self.slow = {1}
+        t0 = time.monotonic()
+        with patch.object(ptz_mod, "PICTURE_TIMEOUT", 0.2), self.assertLogs("cameras.ptz", "WARNING"):
+            self.assertTrue(self.refresh())
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual([p["picture"] for p in self.presets()], [True, False, False, True])
+
+    def test_an_overrun_is_cancelled(self):
+        cancelled = threading.Event()
+
+        async def api(path):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        self.client.api_request = AsyncMock(side_effect=api)
+        worker = _LoopWorker(self.client)
+        self.addCleanup(worker.close)
+        t0 = time.monotonic()
+        with patch.object(ptz_mod, "REFRESH_TIMEOUT", 0.3), self.assertLogs("cameras.ptz", "WARNING"):
+            self.assertFalse(ptz_mod.refresh(self.HOST, "cam1", worker))
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertTrue(cancelled.wait(2), "the read on the worker's loop was cancelled")
+        self.assertIsNone(ptz_mod.last_read(self.HOST, "cam1"))
+
+    def test_unsafe_camera_ids_make_no_calls(self):
+        for cid in ("../x", "", "a/b", "x" * 65, None):
+            with self.subTest(cid=cid):
+                self.assertFalse(ptz_mod.refresh(self.HOST, cid))
+                self.assertFalse(ptz_mod.schedule(self.HOST, cid))
+                self.assertEqual(ptz_mod.current(self.HOST, cid), (ptz_mod.fallback(), None))
+        self.assertEqual(self.api_calls, [])
+        self.assertEqual(self.asked, [])
+
+    def test_no_local_account_offers_numbered_presets(self):
+        self.refresh()
+        with patch.object(ev_mod, "_workers", {}):
+            self.assertIsNone(ptz_mod.last_read(self.HOST, "cam1"))
+            self.assertEqual(ptz_mod.current(self.HOST, "cam1"), (ptz_mod.fallback(), None))
+            self.assertFalse(ptz_mod.refresh(self.HOST, "cam1"))
+        self.assertEqual(ptz_mod.current("10.9.9.9", "cam1"), (ptz_mod.fallback(), None), "another site's camera")
+
+    def test_home_preset(self):
+        self.home = {"ptz": {"pan": 17385, "tilt": 10582, "zoom": 0}}
+        self.refresh()
+        self.assertEqual(ptz_mod.current(self.HOST, "cam1")[1], 0)
+
+    def test_home_unreadable_still_gives_the_list(self):
+        async def api(path):
+            if path.endswith("/home"):
+                raise RuntimeError("no home")
+            return self.raw
+        self.client.api_request = AsyncMock(side_effect=api)
+        self.assertTrue(self.refresh())
+        self.assertEqual(len(self.presets()), 4)
+
+    def test_empty_and_single(self):
+        self.raw = []
+        self.refresh()
+        self.assertEqual(self.presets(), [])
+        self.raw = PTZ_RAW[1:2]
+        self.refresh()
+        self.assertEqual([p["label"] for p in self.presets()], ["Hottub"])
+
+    def test_prune_forgets_cameras_gone_from_the_site(self):
+        self.refresh()
+        ptz_mod.prune(self.HOST, ["cam1", "other"])
+        self.assertTrue(self.files())
+        ptz_mod.prune("10.9.9.9", [])
+        self.assertTrue(self.files(), "another site's list leaves this one alone")
+        ptz_mod.prune(self.HOST, ["other"])
+        self.assertEqual(self.files(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "cam1.list.json")))
+        self.assertIsNone(ptz_mod.last_read(self.HOST, "cam1"))
+
+    def test_etag_is_the_apps_own(self):
+        self.protect[0] = ('W/"6e74-protect"', b"pic-0")
+        self.refresh()
+        data, etag = ptz_mod.picture("cam1", 0, H0)
+        self.assertNotIn("protect", etag)
+        self.assertEqual(etag, f'"{self.version(0)}"')
+
+
+class PtzScheduleTests(SimpleTestCase):
+    """schedule(): never waits, one read per camera at a time, not too often."""
+
+    def setUp(self):
+        for name, value in (("_running", set()), ("_last", {})):
+            p = patch.object(ptz_mod, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(ev_mod, "_workers", {"10.0.0.1": _FakeWorker()})
+        p.start()
+        self.addCleanup(p.stop)
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+        self.calls = []
+
+        def refresh(host, camera_id):
+            self.calls.append((host, camera_id))
+            self.gate.wait(5)
+        p = patch.object(ptz_mod, "refresh", refresh)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def idle(self):
+        for _ in range(100):
+            if not ptz_mod._running:
+                return
+            time.sleep(0.02)
+        self.fail("refresh still running")
+
+    def test_once_at_a_time_and_not_too_often(self):
+        t0 = time.monotonic()
+        self.assertTrue(ptz_mod.schedule("10.0.0.1", "cam1"))
+        self.assertLess(time.monotonic() - t0, 0.5, "never waits for the read")
+        self.assertTrue(ptz_mod.running("cam1"))
+        self.assertFalse(ptz_mod.schedule("10.0.0.1", "cam1", min_interval=0), "one at a time")
+        self.assertTrue(ptz_mod.schedule("10.0.0.1", "cam2"), "other cameras aren't held up")
+        self.gate.set()
+        self.idle()
+        self.assertFalse(ptz_mod.running("cam1"))
+        self.assertFalse(ptz_mod.schedule("10.0.0.1", "cam1"), "ran less than MIN_INTERVAL_S ago")
+        self.assertTrue(ptz_mod.schedule("10.0.0.1", "cam1", min_interval=0))
+        self.idle()
+        self.assertEqual(sorted(self.calls), [("10.0.0.1", "cam1"), ("10.0.0.1", "cam1"), ("10.0.0.1", "cam2")])
+
+    def test_no_local_account_no_read(self):
+        self.assertFalse(ptz_mod.schedule("10.9.9.9", "cam1"))
+        self.assertEqual(self.calls, [])
+
+    def test_a_crash_is_logged_and_frees_the_camera(self):
+        def boom(host, camera_id):
+            raise RuntimeError("bug")
+        with patch.object(ptz_mod, "refresh", boom), self.assertLogs("cameras.ptz", "ERROR"):
+            self.assertTrue(ptz_mod.schedule("10.0.0.1", "cam1"))
+            self.idle()
+        self.assertTrue(ptz_mod.schedule("10.0.0.1", "cam1", min_interval=0))
+        self.gate.set()
+        self.idle()  # never leave a run behind for the next test's patches
+
+
+class PtzFetchPictureTests(SimpleTestCase):
+    """_fetch_picture sends If-None-Match on the worker's own session (no new login)."""
+
+    def run_fetch(self, status, etag_sent, etag_back='W/"2"', body=b"jpg"):
+        seen = {}
+
+        class Resp:
+            def __init__(self):
+                self.status = status
+                self.headers = {"ETag": etag_back}
+
+            async def read(self):
+                return body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        class Session:
+            def get(self, url, headers=None, ssl=None):
+                seen.update(url=url, headers=headers, ssl=ssl)
+                return Resp()
+
+        client = MagicMock()
+        client.headers = {"cookie": "TOKEN=x", "x-csrf-token": "c"}
+        client.ensure_authenticated = AsyncMock()
+        client.get_session = AsyncMock(return_value=Session())
+        out = asyncio.run(ptz_mod._fetch_picture(client, "10.0.0.1", "cam1", 2, etag_sent))
+        client.ensure_authenticated.assert_awaited_once()
+        return out, seen
+
+    def test_conditional_get(self):
+        out, seen = self.run_fetch(304, 'W/"1"')
+        self.assertEqual(out, (304, 'W/"1"', None))
+        self.assertEqual(seen["url"], "https://10.0.0.1/proxy/protect/api/cameras/cam1/ptz/snapshot/2")
+        self.assertEqual(seen["headers"]["If-None-Match"], 'W/"1"')
+        self.assertEqual(seen["headers"]["cookie"], "TOKEN=x", "the worker's session cookie")
+        self.assertFalse(seen["ssl"])
+
+    def test_first_fetch_and_changes(self):
+        out, seen = self.run_fetch(200, "")
+        self.assertEqual(out, (200, 'W/"2"', b"jpg"))
+        self.assertNotIn("If-None-Match", seen["headers"])
+        self.assertEqual(self.run_fetch(404, "")[0], (404, None, None))
+
+
+class FetchCamerasPresetListTests(TestCase):
+    """The camera list carries each PTZ camera's last-read presets and never waits for a read."""
+
+    HOST = '192.168.10.1'
+
+    def setUp(self):
+        django_cache.clear()
+        self.dir = _ptz_tmp(self)
+        # The shared mock NVR's ids ("cam_front") have an underscore; Protect's are hex.
+        p = patch.object(ptz_mod, "_SAFE", re.compile(r"^[A-Za-z0-9_]{1,64}$"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fetch(self):
+        def post(url, **kwargs):
+            if 'cam_front/ptz/goto/1000' in url:
+                return _make_mock_response({'error': 'not found'}, status_code=404)
+            return _mock_post_non_ptz(url, **kwargs)
+        from .protect_api import _fetch_cameras_from_site_ex
+        with patch('cameras.protect_api.requests.get', side_effect=_mock_get_side_effect), \
+                patch('cameras.protect_api.requests.post', side_effect=post):
+            cams, complete = _fetch_cameras_from_site_ex(self.HOST, 'k')
+        return {c['camera_id']: c for c in cams}, complete
+
+    def test_presets_land_on_ptz_cameras_only(self):
+        presets = [{"slot": 0, "label": "Hottub", "hash": "aa", "picture": True, "version": "v1"}]
+        with patch('cameras.protect_api.ptz.schedule') as schedule, \
+                patch('cameras.protect_api.ptz.current', return_value=(presets, 0)):
+            cams, complete = self.fetch()
+        schedule.assert_called_once_with(self.HOST, 'cam_front')
+        self.assertEqual((cams['cam_front']['presets'], cams['cam_front']['ptz_home'],
+                          cams['cam_front']['ptz_presets']), (presets, 0, 1))
+        self.assertNotIn('presets', cams['cam_back'])
+        self.assertTrue(complete)
+
+    def test_no_presets_means_no_row(self):
+        with patch('cameras.protect_api.ptz.schedule'), patch('cameras.protect_api.ptz.current', return_value=([], None)):
+            cams, _ = self.fetch()
+        self.assertEqual(cams['cam_front']['ptz_presets'], 0)
+        self.assertTrue(cams['cam_front']['is_ptz'])
+
+    def test_a_crash_never_loses_the_camera_or_shortens_the_cache(self):
+        with patch('cameras.protect_api.ptz.schedule', side_effect=RuntimeError("bug")), \
+                self.assertLogs("cameras.protect_api", "WARNING"):
+            cams, complete = self.fetch()
+        self.assertEqual(cams['cam_front']['ptz_presets'], 4)
+        self.assertTrue(complete)
+
+    def test_a_slow_private_api_never_holds_up_the_list(self):
+        """Protect's private API hangs: the list (detections, streams) comes back at once,
+        complete, with "Preset 1..4"; the background read is cancelled when it overruns."""
+        started, cancelled = threading.Event(), threading.Event()
+
+        async def api(path):
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        client = MagicMock()
+        client.api_request = AsyncMock(side_effect=api)
+        worker = _LoopWorker(client)
+        self.addCleanup(worker.close)
+        with patch.object(ev_mod, '_workers', {self.HOST: worker}), patch.object(ptz_mod, 'REFRESH_TIMEOUT', 1), \
+                patch.object(ptz_mod, '_last', {}), patch.object(ptz_mod, '_running', set()), \
+                self.assertLogs("cameras.ptz", "WARNING") as logs:
+            t0 = time.monotonic()
+            cams, complete = self.fetch()
+            took = time.monotonic() - t0
+            self.assertTrue(started.wait(2), "the read was started")
+            self.assertTrue(cancelled.wait(3), "and cancelled after REFRESH_TIMEOUT")
+            for _ in range(100):
+                if not ptz_mod._running:
+                    break
+                time.sleep(0.02)
+        self.assertLess(took, 0.9, "the list waited for the private API")
+        self.assertTrue(complete, "a slow preset read never shortens the cache")
+        self.assertIn('detections', cams['cam_front'])
+        self.assertIn('detections', cams['cam_back'])
+        self.assertEqual(cams['cam_front']['presets'], ptz_mod.fallback())
+        self.assertIn("cancelled", "\n".join(logs.output))
+
+    def test_a_finished_read_shows_on_the_next_list(self):
+        presets = [{"slot": 0, "label": "Hottub", "hash": "aa", "picture": False, "version": ""}]
+        with patch.object(ev_mod, '_workers', {self.HOST: _FakeWorker()}), patch('cameras.protect_api.ptz.schedule'):
+            os.makedirs(self.dir)
+            with open(os.path.join(self.dir, 'cam_front.list.json'), 'w') as f:
+                json.dump({'host': self.HOST, 'presets': presets, 'home': 0}, f)
+            cams, _ = self.fetch()
+        self.assertEqual((cams['cam_front']['presets'], cams['cam_front']['ptz_home']), (presets, 0))
+
+    def test_cameras_gone_from_the_site_are_forgotten(self):
+        os.makedirs(self.dir)
+        for name, body in (('gone.list.json', {'host': self.HOST, 'presets': [], 'home': None}),
+                           ('gone_0_aa.jpg', None), ('gone_0_aa.json', {}),
+                           ('far.list.json', {'host': '10.9.9.9', 'presets': [], 'home': None}), ('far_0_aa.jpg', None)):
+            with open(os.path.join(self.dir, name), 'w') as f:
+                f.write(json.dumps(body) if body is not None else 'jpg')
+        with patch('cameras.protect_api.ptz.schedule'):
+            self.fetch()
+        self.assertEqual(sorted(os.listdir(self.dir)), ['far.list.json', 'far_0_aa.jpg'])
+
+    def test_a_failed_camera_list_forgets_nothing(self):
+        with patch('cameras.protect_api.ptz.prune') as prune, \
+                patch('cameras.protect_api.requests.get', side_effect=_requests.ConnectionError("down")), \
+                self.assertLogs("cameras.protect_api", "ERROR"):
+            from .protect_api import _fetch_cameras_from_site_ex
+            self.assertEqual(_fetch_cameras_from_site_ex(self.HOST, 'k'), (None, False))
+        prune.assert_not_called()
+
+
+class PtzPageTests(GuestTestCase):
+    """Preset chips/cards on the page: names, pictures through the app, fallbacks."""
+
+    def page(self, presets, home=None, admin=True):
+        self.is_admin = admin
+        sites = [{"id": "1", "name": "Home", "host": "10.0.0.1", "ok": True, "cameras": [
+            {"camera_id": "pub", "name": "Hot Tub", "stream_name": "hot_tub", "rtsp_url": "rtsps://x",
+             "is_ptz": True, "ptz_presets": len(presets or []), "presets": presets, "ptz_home": home}]}]
+        with patch("cameras.views.get_protect_cameras", return_value=sites):
+            return self.client.get("/cameras/").content.decode()
+
+    def test_names_pictures_and_home(self):
+        html = self.page([{"slot": 0, "label": "Hottub", "hash": "ab12", "picture": True},
+                          {"slot": 3, "label": "A very long preset name that will not fit", "hash": "", "picture": False}],
+                         home=0)
+        self.assertIn('aria-label="Point the camera at"', html)
+        self.assertIn('>Point the camera at<', html)
+        self.assertIn('data-src="/cameras/ptz/thumb/pub/0/?v=ab12"', html)
+        self.assertNotIn("/ptz/thumb/pub/3/", html, "no picture: the numbered tile")
+        self.assertIn('<span class="ptz-num">4</span>', html)
+        self.assertIn('aria-label="A very long preset name that will not fit"', html)
+        self.assertIn('data-home-slot="0"', html)
+        self.assertNotIn("10.0.0.1", html, "no Protect address in the page")
+        self.assertNotIn("snapshot/0?hash", html)
+        self.assertNotIn('class="ptz-btn active"', html)
+
+    def test_one_preset_still_gets_a_row_and_none_gets_none(self):
+        self.assertEqual(self.page([{"slot": 0, "label": "Deck", "hash": "", "picture": False}]).count('class="ptz-btn"'), 2)
+        html = self.page([])
+        self.assertNotIn('class="ptz-controls', html)
+        self.assertNotRegex(html, r'class="cam-card[^"]*has-ptz')
+
+    def test_no_home_match_highlights_nothing(self):
+        html = self.page(ptz_mod.fallback())
+        self.assertNotIn("data-home-slot", html)
+        self.assertNotRegex(html, r'class="ptz-btn"[^>]*aria-pressed="true"')
+        self.assertRegex(html, r'class="cam-card[^"]*has-ptz')
+
+    def test_views_toggle_starts_hidden_and_points_at_the_row(self):
+        """One "Views" toggle per tile (none under the tile on phones), hidden by default,
+        counting the presets; both toggles control the tile's row. Also without an account."""
+        import re
+
+        for presets, n in (([{"slot": 0, "label": "Hottub", "hash": "", "picture": False},
+                             {"slot": 2, "label": "Stairs", "hash": "", "picture": False}], 2),
+                           (ptz_mod.fallback(), len(ptz_mod.fallback()))):
+            with self.subTest(n=n):
+                html = self.page(presets)
+                self.assertEqual(html.count('class="ptz-toggle ptz-views"'), 1)
+                self.assertIn(f'aria-label="Show camera views ({n})"', html)
+                self.assertEqual(len(re.findall(r'class="ptz-controls ptz-(?:card|flow)"[^>]*data-ptz-state="hidden"', html)), 2)
+                self.assertEqual(html.count('aria-label="Hide camera views"'), 2)
+                controls = set(re.findall(r'class="ptz-toggle[^"]*"[^>]*aria-controls="([^"]+)"', html))
+                self.assertEqual(controls, {"ptz-card-pub"})
+                self.assertIn('class="ptz-body" id="ptz-card-pub"', html)
+                self.assertIn('class="ptz-body" id="ptz-flow-pub"', html)
+
+    def test_the_last_read_wins_over_the_cached_camera_list(self):
+        """A read that finished after the camera list was cached shows on the next page load."""
+        read = ([{"slot": 0, "label": "New name", "hash": "ab12", "picture": True, "version": "0123456789ab"}], 0)
+        with patch.object(ptz_mod, "last_read", return_value=read):
+            html = self.page(ptz_mod.fallback())
+        self.assertIn('aria-label="New name"', html)
+        self.assertIn('data-src="/cameras/ptz/thumb/pub/0/?v=0123456789ab"', html)
+        self.assertIn('data-home-slot="0"', html)
+        self.assertNotIn("Preset 2", html)
+
+
+class PtzThumbViewTests(GuestTestCase):
+    """The app's own picture and preset-list endpoints: same checks as moving the camera."""
+
+    def setUp(self):
+        super().setUp()
+        self.is_admin = True
+        _ptz_tmp(self)
+        self.sites = [{"id": "1", "name": "Home", "host": "10.0.0.1", "ok": True, "cameras": [
+            {"camera_id": "pub", "name": "Hot Tub", "stream_name": "hot_tub", "is_ptz": True,
+             "presets": [{"slot": 0, "label": "Hottub", "hash": "ab12", "picture": True}]},
+            {"camera_id": "plain", "name": "Deck", "stream_name": "deck", "is_ptz": False}]}]
+        for target in ("cameras.views.get_protect_cameras", "cameras.protect_api.get_protect_cameras"):
+            p = patch(target, return_value=self.sites)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(ptz_mod, "schedule")
+        self.schedule = p.start()
+        self.addCleanup(p.stop)
+
+    def store(self, data=b"jpg-1"):
+        ptz_mod._dir().mkdir(parents=True, exist_ok=True)
+        return ptz_mod._write("pub", 0, "ab12", data, 'W/"1"')
+
+    def read(self, **preset):
+        """As if the background read had stored this preset 0."""
+        p = {"slot": 0, "label": "Hottub", "hash": "ab12", "picture": True, "version": "", **preset}
+        return patch.object(ptz_mod, "last_read", return_value=([p], None))
+
+    def test_serves_the_stored_picture_and_revalidates(self):
+        self.store()
+        resp = self.client.get("/cameras/ptz/thumb/pub/0/?v=ab12")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp["Content-Type"], "image/jpeg")
+        self.assertEqual(resp.content, b"jpg-1")
+        self.assertIn("no-cache", resp["Cache-Control"])
+        etag = resp["ETag"]
+        again = self.client.get("/cameras/ptz/thumb/pub/0/", HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(again.status_code, 304)
+        self.store(b"jpg-2")
+        changed = self.client.get("/cameras/ptz/thumb/pub/0/", HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual((changed.status_code, changed.content), (200, b"jpg-2"))
+
+    def test_the_versioned_url_is_always_rechecked(self):
+        """The browser may keep the picture but must ask first, so the permission check runs."""
+        version = self.store()
+        with self.read(version=version):
+            for url in (f"/cameras/ptz/thumb/pub/0/?v={version}", "/cameras/ptz/thumb/pub/0/?v=old"):
+                cc = self.client.get(url)["Cache-Control"]
+                self.assertIn("no-cache", cc)
+                self.assertNotIn("max-age", cc)
+
+    def test_a_permission_change_stops_the_same_versioned_url(self):
+        """Admin, then a guest without PTZ on the same browser: the same URL with the ETag the
+        browser kept gets 403, not 304; a guest with PTZ gets the 304 again."""
+        version = self.store()
+        url = f"/cameras/ptz/thumb/pub/0/?v={version}"
+        with self.read(version=version):
+            first = self.client.get(url)
+            self.assertEqual(first.status_code, 200)
+            etag = first["ETag"]
+            self.assertEqual(self.client.get(url, HTTP_IF_NONE_MATCH=etag).status_code, 304)
+            self.is_admin = False
+            self.guests(ptz=False)
+            self.assertEqual(self.client.get(url, HTTP_IF_NONE_MATCH=etag).status_code, 403)
+            self.assertEqual(self.client.get(url).status_code, 403)
+            self.guests(ptz=True)
+            self.assertEqual(self.client.get(url, HTTP_IF_NONE_MATCH=etag).status_code, 304)
+
+    def test_a_miss_asks_for_a_read_and_never_waits(self):
+        resp = self.client.get("/cameras/ptz/thumb/pub/0/")
+        self.assertEqual(resp.status_code, 404)
+        self.schedule.assert_called_once_with("10.0.0.1", "pub")
+
+    def test_missing(self):
+        self.store()
+        self.assertEqual(self.client.get("/cameras/ptz/thumb/pub/5/").status_code, 404, "no such preset")
+        self.assertIn(self.client.get("/cameras/ptz/thumb/nope/0/").status_code, (403, 404))
+
+    def test_same_checks_as_moving_the_camera(self):
+        self.store()
+        self.is_admin = False
+        for url in ("/cameras/ptz/thumb/pub/0/", "/cameras/ptz/presets/pub/"):
+            with self.subTest(url=url):
+                self.guests(ptz=False)
+                self.assertEqual(self.client.get(url).status_code, 403)
+                self.guests(ptz=True, nvrs={"1": {"default": "hidden"}})
+                self.assertEqual(self.client.get(url).status_code, 403)
+                self.guests(ptz=True)
+                self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_preset_list_for_a_page_open_a_while(self):
+        resp = self.client.get("/cameras/ptz/presets/pub/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"presets": [
+            {"slot": 0, "number": 1, "label": "Hottub", "picture_url": "/cameras/ptz/thumb/pub/0/?v=ab12"}],
+            "home": None, "pending": False})
+        self.assertIn("no-store", resp["Cache-Control"])
+        self.assertNotIn("10.0.0.1", resp.content.decode())
+        self.schedule.assert_called_once_with("10.0.0.1", "pub", min_interval=60)
+        self.assertEqual(self.client.get("/cameras/ptz/presets/plain/").status_code, 404, "not a PTZ camera")
+
+    def test_preset_list_says_when_a_read_is_under_way(self):
+        """The page polls while pending, so it shows the read's result without a reload."""
+        with patch.object(ptz_mod, "running", return_value=True) as running:
+            self.assertTrue(self.client.get("/cameras/ptz/presets/pub/").json()["pending"])
+        running.assert_called_once_with("pub")
+        self.assertFalse(self.client.get("/cameras/ptz/presets/pub/").json()["pending"])
+
+    def test_preset_list_follows_a_new_hash_and_a_new_etag(self):
+        """The picture URL changes when the hash changes and when Protect's ETag gave new bytes."""
+        urls = []
+        for preset in ({"version": "v1"}, {"hash": "cd34", "version": "v2"}, {"hash": "cd34", "version": "v3"},
+                       {"label": "Hot tub", "hash": "cd34", "version": "v3"}):
+            with self.read(**preset):
+                body = self.client.get("/cameras/ptz/presets/pub/").json()
+            urls.append(body["presets"][0]["picture_url"])
+        self.assertEqual(urls[:3], ["/cameras/ptz/thumb/pub/0/?v=v1", "/cameras/ptz/thumb/pub/0/?v=v2",
+                                    "/cameras/ptz/thumb/pub/0/?v=v3"])
+        self.assertEqual(body["presets"][0]["label"], "Hot tub")
