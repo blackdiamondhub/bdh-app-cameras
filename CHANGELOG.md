@@ -32,6 +32,14 @@
   without changing its size. Long names wrap to two lines before "…". The crosshair glyph shows
   only on standalone preset buttons. Touch screens never show the hover chips on small tiles.
 - Only Protect's exact default name "Preset" becomes "Preset N"; a name like "Preset 7" is kept.
+- Preset pictures are always rechecked by the browser before use (no-cache with an ETag), so a
+  permission change on a shared browser (an admin signing out of the wall) applies at once.
+- Reopening the presets while the app is still reading Protect shows the result when the read
+  ends, without a reload (the page asks again every 2 s while the row is in view). The row is
+  rebuilt to Protect's slots: new presets appear, deleted ones go, and none means no row.
+- While a move is on its way an amber ring runs round the button; the name stays readable.
+- Hover chips on small tiles appear only after a mouse has moved over the page, never from a
+  touch or a pen.
 
 ## 2.8.0b24
 

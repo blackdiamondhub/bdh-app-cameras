@@ -434,6 +434,12 @@ def schedule(host, camera_id, min_interval=MIN_INTERVAL_S):
     return True
 
 
+def running(camera_id):
+    """Whether a background read of the camera is under way."""
+    with _lock:
+        return camera_id in _running
+
+
 def find(host, camera_id, slot):
     """The last-read preset in ``slot`` of a camera, or None."""
     for p in (last_read(host, camera_id) or ([], None))[0]:

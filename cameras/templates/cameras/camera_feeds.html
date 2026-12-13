@@ -264,20 +264,27 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     .ptz-flow .ptz-glyph,
     .cam-card:not(.hero):not(:fullscreen) .ptz-glyph { display: inline-block; }
     .ptz-pic { display: none; }
-    /* Pressed look at once; the spinner only if the camera takes a while, drawn
-       over the button so nothing changes size. */
+    /* Pressed look at once; if the camera takes a while an amber ring runs round
+       the button (drawn over its border, so nothing changes size). The name keeps
+       its full contrast. */
     .ptz-btn.pending { transform: scale(.96); border-color: rgba(255,195,92,.7); }
-    .ptz-btn.spinning .ptz-name { opacity: .35; }
+    @property --ptz-a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
     .ptz-btn.spinning::after {
-        content: ""; position: absolute; top: 50%; left: 50%; width: 22px; height: 22px; margin: -14px 0 0 -14px;
-        border: 3px solid rgba(255,255,255,.3); border-top-color: #fff; border-radius: 50%;
-        animation: ptz-spin .8s linear infinite;
+        content: ""; position: absolute; inset: -1px; border-radius: inherit; padding: 3px; pointer-events: none;
+        background: conic-gradient(from var(--ptz-a), #ffc35c 0 30%, rgba(255,195,92,.18) 30% 100%);
+        -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+        -webkit-mask-composite: xor; mask-composite: exclude;
+        animation: ptz-spin .9s linear infinite;
     }
-    @keyframes ptz-spin { to { transform: rotate(360deg); } }
+    @keyframes ptz-spin { to { --ptz-a: 360deg; } }
+    @media (prefers-reduced-motion: reduce) { .ptz-btn.spinning::after { animation: none; } }
+    .ptz-controls.ptz-empty { display: none !important; }
     /* Where the camera points: the same amber everywhere. */
     .ptz-btn[aria-pressed="true"] { background: #ffc35c; border-color: #ffc35c; color: #1a1208; }
     .ptz-btn[aria-pressed="true"] .ptz-glyph { color: #1a1208; }
-    .ptz-btn[aria-pressed="true"].spinning::after { border-color: rgba(26,18,8,.3); border-top-color: #1a1208; }
+    .ptz-btn[aria-pressed="true"].spinning::after {
+        background: conic-gradient(from var(--ptz-a), #1a1208 0 30%, rgba(26,18,8,.2) 30% 100%);
+    }
     /* A failed move: the hub's error toast, drawn here when the hub can't show it
        (fullscreen covers the hub, or the app runs on its own). */
     .ptz-toast {
@@ -316,7 +323,9 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         background: rgba(255,195,92,.14); border: 2px solid #ffc35c; color: #ffc35c; padding: 5px;
     }
     .cam-card:fullscreen .ptz-btn[aria-pressed="true"] .ptz-glyph { color: #ffc35c; }
-    .cam-card:fullscreen .ptz-btn[aria-pressed="true"].spinning::after { border-color: rgba(255,255,255,.3); border-top-color: #fff; }
+    .cam-card:fullscreen .ptz-btn[aria-pressed="true"].spinning::after {
+        background: conic-gradient(from var(--ptz-a), #fff 0 30%, rgba(255,255,255,.2) 30% 100%);
+    }
 
     /* Hide/show, only where the row covers the video: the hero tile and fullscreen
        (not portrait phones, whose cards sit below the picture). Hidden by default:
@@ -1895,15 +1904,18 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         const LIST_URL = id => '{% url "ptz_presets" "CAMID" %}'.replace('CAMID', encodeURIComponent(id));
         const RETURN_HOME_MS = window.__ptzReturnHomeMs || 30000;  // tests shorten it
         const LIST_MS = window.__ptzListMs ?? 15000;  // a camera's list is asked for at most this often
+        const POLL_MS = window.__ptzPollMs || 2000;  // while the app is still reading Protect
+        const POLLS = 15;
         const SPIN_MS = 250;
         const PIC_MIN_PX = 160;
         const FAILED = "Couldn't move the camera. Try again.";
         const KEY = 'cameras.ptzPresets.';
         const state = {};
-        // Hover chips on ordinary tiles: only with a mouse, never from a touch.
-        const canHover = () => document.documentElement.classList.add('ptz-hover');
-        try { if (matchMedia('(any-hover: hover)').matches) canHover(); } catch (e) { /* no hover then */ }
-        addEventListener('pointermove', e => { if (e.pointerType === 'mouse') canHover(); }, {passive: true});
+        // Hover chips on ordinary tiles: only once a mouse has moved over the page,
+        // never from a touch or a pen (a tap would flash them on its way into fullscreen).
+        addEventListener('pointermove', e => {
+            if (e.pointerType === 'mouse') document.documentElement.classList.add('ptz-hover');
+        }, {passive: true});
         const groups = id => [...document.querySelectorAll('.ptz-controls')].filter(g => g.dataset.cameraId === id);
         const homeOf = id => {
             const g = groups(id).find(g => g.dataset.homeSlot !== undefined);
@@ -1928,7 +1940,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             const id = g.dataset.cameraId;
             g.dataset.ptzState = stored(id);
             if (state[id]) return;
-            state[id] = {active: null, timer: 0, moving: null, queued: null, asked: 0};
+            state[id] = {active: null, timer: 0, moving: null, queued: null, asked: 0, poll: 0, polls: 0};
             highlight(id, homeOf(id));
         });
         // Hide/show (drawn only where the row covers the video; see the CSS). One
@@ -1969,31 +1981,96 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         }
 
         // A page open for a while: names and pictures as Protect has them now.
-        // Asked for when the row is shown and when a tile goes fullscreen.
-        function revalidate(id) {
+        // Asked for when the row is shown and when a tile goes fullscreen; while
+        // the app is still reading Protect (pending) it asks again every POLL_MS,
+        // as long as the row is in view, so the read's result shows without a reload.
+        function inView(id) {
+            const card = document.fullscreenElement;
+            if (card && card.dataset.cameraId === id) return true;
+            return groups(id).some(g => g.dataset.ptzState === 'shown' && g.getClientRects().length);
+        }
+        function revalidate(id, poll) {
             const s = state[id];
-            if (!s || Date.now() - s.asked < LIST_MS) return;
+            if (!s) return;
+            if (poll) {
+                if (!inView(id)) { s.polls = 0; return; }
+            } else {
+                if (Date.now() - s.asked < LIST_MS) return;
+                s.polls = 0;
+            }
             s.asked = Date.now();
+            clearTimeout(s.poll);
             fetch(LIST_URL(id), {headers: {'Accept': 'application/json'}})
                 .then(r => r.ok ? r.json() : null).catch(() => null).then(data => {
                     if (!data || !Array.isArray(data.presets)) return;
-                    const bySlot = new Map(data.presets.map(p => [p.slot, p]));
                     groups(id).forEach(g => {
                         if (data.home === null || data.home === undefined) delete g.dataset.homeSlot;
                         else g.dataset.homeSlot = data.home;
-                        g.querySelectorAll('.ptz-btn').forEach(b => update(b, bySlot.get(Number(b.dataset.slot))));
+                        reconcile(g, data.presets);
                     });
+                    const slots = new Set(data.presets.map(p => p.slot));
+                    highlight(id, slots.has(s.active) ? s.active : null);
                     const card = ptzCards.find(c => c.dataset.cameraId === id);
                     if (card) fit(card);
+                    if (data.pending && s.polls < POLLS) {
+                        s.polls++;
+                        s.poll = setTimeout(() => revalidate(id, true), POLL_MS);
+                    }
                 });
         }
+        // The row as the returned list has it: same order, new slots added,
+        // gone slots removed, none at all -> no row (and no "Views").
+        function reconcile(g, presets) {
+            const list = g.querySelector('.ptz-list');
+            const have = new Map([...list.querySelectorAll('.ptz-btn')].map(b => [Number(b.dataset.slot), b]));
+            const keep = new Set();
+            presets.forEach(p => {
+                let btn = have.get(p.slot);
+                if (!btn) btn = wire(make(g, p));
+                keep.add(btn);
+                update(btn, p);
+                list.appendChild(btn);  // in the list's order, after the hide chevron
+            });
+            have.forEach(b => { if (!keep.has(b)) b.remove(); });
+            g.classList.toggle('ptz-empty', !presets.length);
+            const views = g.querySelector('.ptz-views');
+            if (views) views.setAttribute('aria-label', `Show camera views (${presets.length})`);
+        }
+        function make(g, p) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'ptz-btn';
+            btn.dataset.cameraId = g.dataset.cameraId;
+            btn.dataset.slot = p.slot;
+            btn.setAttribute('aria-pressed', 'false');
+            if (g.classList.contains('ptz-card')) {
+                const pic = document.createElement('span');
+                pic.className = 'ptz-pic';
+                pic.setAttribute('aria-hidden', 'true');
+                const num = document.createElement('span');
+                num.className = 'ptz-num';
+                pic.appendChild(num);
+                btn.appendChild(pic);
+            }
+            const name = document.createElement('span');
+            name.className = 'ptz-name';
+            const glyph = document.createElement('i');
+            glyph.className = 'fas fa-crosshairs ptz-glyph';
+            glyph.setAttribute('aria-hidden', 'true');
+            const text = document.createElement('span');
+            text.className = 'ptz-text';
+            name.append(glyph, text);
+            btn.appendChild(name);
+            return btn;
+        }
         function update(btn, p) {
-            if (!p) return;  // a preset gone since the page loaded stays until a reload
             btn.setAttribute('aria-label', p.label);
             const text = btn.querySelector('.ptz-text');
             if (text.textContent !== p.label) text.textContent = p.label;
             const pic = btn.querySelector('.ptz-pic');
             if (!pic) return;
+            const num = pic.querySelector('.ptz-num');
+            if (num && num.textContent !== String(p.number)) num.textContent = p.number;
             let img = pic.querySelector('img');
             if (!p.picture_url) { if (img) img.remove(); return; }
             if (!img) { img = document.createElement('img'); img.alt = ''; pic.appendChild(img); }
@@ -2024,7 +2101,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 if (next) send(id, next);
             });
         }
-        document.querySelectorAll('.ptz-btn').forEach(btn => {
+        function wire(btn) {
             btn.addEventListener('click', e => {
                 e.stopPropagation();
                 const id = btn.dataset.cameraId;
@@ -2044,7 +2121,9 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 if (s.queued) settle(s.queued);
                 s.queued = m;
             });
-        });
+            return btn;
+        }
+        document.querySelectorAll('.ptz-btn').forEach(wire);
 
         // Tiles: chips beside the camera name, or above it when they don't fit.
         function fitRow(card) {

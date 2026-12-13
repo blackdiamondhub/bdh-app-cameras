@@ -923,7 +923,8 @@ def ptz_presets(request, camera_id):
 
     Same checks as moving the camera. Also asks for a background read (at most
     once a minute per camera), so a preset re-saved in Protect shows on the
-    next look.
+    next look. ``pending`` is true while that read is under way; the page asks
+    again shortly, so it shows the result without a reload.
     """
     if not (policy.can_view(request, camera_id, get_protect_cameras) and policy.can_ptz(request)):
         return _forbidden()
@@ -932,8 +933,10 @@ def ptz_presets(request, camera_id):
         raise Http404
     if host:
         ptz_mod.schedule(host, camera_id, min_interval=PTZ_LOOK_INTERVAL)
+    # Before reading the store: a read that ends in between is in this answer or the next.
+    pending = bool(host) and ptz_mod.running(camera_id)
     presets, home = _ptz_now(host, cam)
-    resp = JsonResponse({'presets': _page_presets(camera_id, presets), 'home': home})
+    resp = JsonResponse({'presets': _page_presets(camera_id, presets), 'home': home, 'pending': pending})
     resp['Cache-Control'] = 'private, no-store'
     return resp
 
@@ -942,8 +945,11 @@ def ptz_presets(request, camera_id):
 def ptz_thumb(request, camera_id, slot):
     """A preset's saved picture, from the app's store (the background read fills it).
 
-    Same checks as moving the camera. The page asks for ``?v=<version>``; that
-    URL is cacheable, anything else is ``no-cache`` with an ETag.
+    Same checks as moving the camera. The page asks for ``?v=<version>``, so a
+    changed picture gets a new URL. Always ``no-cache`` with an ETag: the browser
+    keeps the picture but asks before each use, so the permission check runs
+    every time (a 304 when allowed and unchanged), e.g. after an admin signs out
+    on a shared wall browser.
     """
     if not (policy.can_view(request, camera_id, get_protect_cameras) and policy.can_ptz(request)):
         return _forbidden()
@@ -963,10 +969,7 @@ def ptz_thumb(request, camera_id, slot):
     else:
         resp = HttpResponse(data, content_type='image/jpeg')
     resp['ETag'] = etag
-    if request.GET.get('v') and request.GET.get('v') == preset.get('version'):
-        resp['Cache-Control'] = 'private, max-age=86400'
-    else:
-        resp['Cache-Control'] = 'private, no-cache'
+    resp['Cache-Control'] = 'private, no-cache'
     return resp
 
 
