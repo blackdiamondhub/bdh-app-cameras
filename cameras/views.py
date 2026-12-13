@@ -22,6 +22,7 @@ from django.views.decorators.clickjacking import xframe_options_sameorigin
 from django.views.decorators.http import require_GET, require_POST
 
 from . import access_api, clips, config, events, frames, policy, popups
+from . import ptz as ptz_mod
 from .deadline import NEVER, Deadline
 from .models import ProtectEvent
 from .pool import Pool
@@ -532,7 +533,8 @@ def camera_feed_view(request):
                     'camera_id': cam.get('camera_id', ''),
                     'is_ptz': ptz and cam.get('is_ptz', False),
                     'ptz_presets': cam.get('ptz_presets', 0) if ptz else 0,
-                    'preset_range': list(range(cam.get('ptz_presets', 0) if ptz else 0)),
+                    'presets': _page_presets(cam) if ptz and cam.get('is_ptz') else [],
+                    'ptz_home': cam.get('ptz_home') if ptz else None,
                     'has_low': bool(cam.get('rtsp_url_low', '')),
                     'is_doorbell': cam.get('is_doorbell', False),
                     'has_mic': cam.get('has_mic', False),
@@ -862,6 +864,54 @@ def go2rtc_script(request, name):
         _scripts[name] = body
     resp = HttpResponse(body, content_type='application/javascript')
     resp['Cache-Control'] = 'public, max-age=3600'
+    return resp
+
+
+def _page_presets(cam):
+    """A PTZ camera's presets for the page: ``[{slot, label, picture_url}]``.
+
+    Cameras cached before preset lists existed get "Preset 1..N".
+    """
+    presets = cam.get('presets')
+    if presets is None:
+        presets = ptz_mod.fallback(cam.get('ptz_presets', 0))
+    camera_id = cam.get('camera_id', '')
+    out = []
+    for p in presets:
+        url = ''
+        if p.get('picture') and camera_id:
+            url = reverse('ptz_thumb', args=[camera_id, p['slot']]) + f"?h={p.get('hash', '')}"
+        out.append({'slot': p['slot'], 'number': p['slot'] + 1, 'label': p['label'], 'picture_url': url})
+    return out
+
+
+@require_GET
+def ptz_thumb(request, camera_id, slot):
+    """A preset's saved picture, from the app's store (fetched through the events worker on a miss).
+
+    Same checks as moving the camera. ``no-cache`` with an ETag, so a re-saved
+    picture replaces the old one in the browser at the next look.
+    """
+    if not (policy.can_view(request, camera_id, get_protect_cameras) and policy.can_ptz(request)):
+        return _forbidden()
+    host, preset = ptz_mod.find(get_protect_cameras(), camera_id, slot)
+    if preset is None:
+        raise Http404
+    data, etag = ptz_mod.picture(camera_id, slot, preset.get('hash', ''))
+    if data is None:
+        worker = events.worker_for_host(host) if host else None
+        if worker is None or not worker.ready:
+            raise Http404
+        if ptz_mod.sync_picture(worker, host, camera_id, slot, preset.get('hash', ''), force=True):
+            data, etag = ptz_mod.picture(camera_id, slot, preset.get('hash', ''))
+        if data is None:
+            raise Http404
+    if request.headers.get('If-None-Match') == etag:
+        resp = HttpResponse(status=304)
+    else:
+        resp = HttpResponse(data, content_type='image/jpeg')
+    resp['ETag'] = etag
+    resp['Cache-Control'] = 'private, no-cache'
     return resp
 
 

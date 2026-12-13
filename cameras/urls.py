@@ -4,6 +4,7 @@ from . import views
 urlpatterns = [
     path('', views.camera_feed_view, name='cameras'),
     path('ptz/goto/', views.ptz_goto, name='ptz_goto'),
+    path('ptz/thumb/<str:camera_id>/<int:slot>/', views.ptz_thumb, name='ptz_thumb'),
     path('door/unlock/', views.door_unlock, name='door_unlock'),
     path('api/talk/prepare/', views.talk_prepare, name='camera_talk_prepare'),
     path('go2rtc/<str:name>', views.go2rtc_script, name='camera_go2rtc_script'),

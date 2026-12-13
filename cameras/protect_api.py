@@ -23,7 +23,7 @@ import urllib3
 
 from django.core.cache import cache as django_cache
 
-from . import config
+from . import config, ptz
 from .deadline import Deadline
 from .pool import Pool
 
@@ -417,7 +417,7 @@ def _find_site_for_camera(camera_id):
     return None, None
 
 
-PTZ_DEFAULT_PRESETS = 4
+PTZ_DEFAULT_PRESETS = ptz.DEFAULT_COUNT
 PTZ_CACHE_KEY_PREFIX = 'protect_ptz_'
 PTZ_CACHE_TTL = 24 * 3600
 
@@ -685,7 +685,9 @@ def _fetch_cameras_from_site_ex(host, api_key, site_name=None):
             else:
                 complete = False
 
-        # Collect PTZ results
+        # Collect PTZ results, then read each PTZ camera's presets (names,
+        # home match, pictures) through the site's events worker.
+        preset_futures = {}
         for f in as_completed(ptz_futures):
             camera_id = ptz_futures[f]
             is_ptz = f.result()
@@ -693,7 +695,18 @@ def _fetch_cameras_from_site_ex(host, api_key, site_name=None):
                 complete = False
             if camera_id in rtsps_results and is_ptz:
                 rtsps_results[camera_id]['is_ptz'] = True
-                rtsps_results[camera_id]['ptz_presets'] = PTZ_DEFAULT_PRESETS
+                preset_futures[pool.submit(ptz.camera_presets, host, camera_id, django_cache)] = camera_id
+        for f in as_completed(preset_futures):
+            cam = rtsps_results[preset_futures[f]]
+            try:
+                presets, home, ok = f.result()
+            except Exception as err:  # never lose the camera over its presets
+                logger.warning("PTZ presets of %s failed: %s", cam['camera_id'], err)
+                presets, home, ok = ptz.fallback(), None, False
+            complete = complete and ok
+            cam['presets'] = presets
+            cam['ptz_home'] = home
+            cam['ptz_presets'] = len(presets)
 
         # A camera without talkback is still a camera; don't shorten the cache for it.
         for f in as_completed(talk_futures):

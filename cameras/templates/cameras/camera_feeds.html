@@ -227,45 +227,86 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     body.show-stats .cam-stats { display: block; }
     .cam-card:fullscreen .cam-stats { top: 4rem; left: 24px; font-size: 14px; padding: 8px 12px; }
 
-    /* PTZ presets: always visible on the hero and in fullscreen (touch kiosk) */
-    .ptz-controls {
-        position: absolute;
-        right: 12px;
-        bottom: 12px;
-        z-index: 3;
-        display: none;
-        gap: 6px;
-        padding: 5px;
-        border-radius: 999px;
-        background: rgba(10,18,28,.7);
-        border: 1px solid rgba(255,255,255,.12);
-    }
+    /* PTZ presets (see _ptz_presets.html). Tiles: name chips, on the hero always
+       and on other tiles on hover; beside the camera name, or above it when the
+       tile is too narrow (ptz-stack, set from the measured width). Fullscreen:
+       picture cards under "Point the camera at". Phones: chips under the tile. */
+    .ptz-controls { display: none; z-index: 3; }
+    .cam-card .ptz-controls { position: absolute; right: 12px; bottom: 12px; max-width: calc(100% - 24px); }
     .cam-card:hover .ptz-controls,
     .cam-card.hero .ptz-controls,
-    .cam-card:fullscreen .ptz-controls { display: flex; }
-
+    .cam-card:fullscreen .ptz-controls { display: block; }
+    .cam-card.hero .ptz-controls { right: 16px; bottom: 13px; max-width: calc(100% - 32px); }
+    .cam-card.ptz-stack .ptz-controls { left: 12px; right: 12px; bottom: 60px; }
+    .cam-card.hero.ptz-stack .ptz-controls { left: 16px; right: 16px; bottom: 68px; }
+    .cam-card.ptz-stack .ptz-list { justify-content: flex-start; }
+    .ptz-head { display: none; }
+    .ptz-list { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
     .ptz-btn {
-        width: 30px;
-        height: 30px;
-        border: 1px solid rgba(255,255,255,.15);
-        border-radius: 50%;
-        background: rgba(255,255,255,.1);
-        color: #fff;
-        font-size: 12px;
-        font-weight: 700;
-        cursor: pointer;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 0;
-        transition: background .15s ease;
+        height: 48px; max-width: 220px; min-width: 48px; padding: 0 16px; box-sizing: border-box;
+        border-radius: 999px; border: 1px solid rgba(255,255,255,.16); background: rgba(10,18,28,.8);
+        color: #eef3fa; font: inherit; font-size: 18px; font-weight: 600; cursor: pointer;
+        display: inline-flex; align-items: center; transition: background .15s ease, transform .1s ease;
     }
-    .ptz-btn:hover { background: rgba(255,255,255,.25); }
-    .ptz-btn.active {
-        background: #ffc35c;
-        border-color: #ffc35c;
-        color: #1a1208;
-        box-shadow: 0 0 10px rgba(255,195,92,.6);
+    .ptz-btn:hover { background: rgba(32,46,66,.92); }
+    .ptz-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .ptz-glyph { flex: none; font-size: 15px; color: #9fb0c8; }
+    .ptz-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ptz-pic { display: none; }
+    /* Pressed look at once; the spinner only if the camera takes a while. */
+    .ptz-btn.pending { transform: scale(.96); border-color: rgba(255,195,92,.7); }
+    .ptz-btn.spinning .ptz-glyph { animation: ptz-spin 1s linear infinite; }
+    .ptz-btn.spinning .ptz-glyph::before { content: "\f1ce"; }
+    @keyframes ptz-spin { to { transform: rotate(360deg); } }
+    /* Where the camera points: the same amber everywhere. */
+    .ptz-btn[aria-pressed="true"] { background: #ffc35c; border-color: #ffc35c; color: #1a1208; }
+    .ptz-btn[aria-pressed="true"] .ptz-glyph { color: #1a1208; }
+    .ptz-toast {
+        display: none; margin-top: 8px; padding: 10px 14px; border-radius: 10px; background: #3a1d1d;
+        border: 1px solid #a84a4a; color: #ffe1e1; font-size: 16px; font-weight: 600;
+    }
+    .ptz-toast.show { display: block; }
+    .cam-card .ptz-toast { position: absolute; right: 0; bottom: 100%; margin: 0 0 8px; white-space: nowrap; }
+
+    /* Fullscreen: picture cards. Pictures only on cards >= 160 px (else no-pic). */
+    .cam-card:fullscreen .ptz-controls {
+        right: 24px; bottom: 24px; left: auto; max-width: calc(100% - 340px);
+        padding: 12px 14px 14px; border-radius: 16px; box-sizing: border-box;
+        background: rgba(10,18,28,.84); border: 1px solid rgba(255,255,255,.12);
+    }
+    .cam-card:fullscreen .ptz-head { display: block; margin: 0 2px 10px; font-size: 20px; font-weight: 600; color: #c3d0e0; }
+    .cam-card:fullscreen .ptz-list { justify-content: flex-start; gap: 10px; }
+    .cam-card:fullscreen .ptz-btn {
+        width: 184px; max-width: none; height: auto; padding: 6px; border-radius: 12px;
+        flex-direction: column; align-items: stretch; background: rgba(255,255,255,.06);
+    }
+    .cam-card:fullscreen .ptz-pic {
+        display: block; position: relative; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; background: #18243a;
+    }
+    .cam-card:fullscreen .ptz-btn.no-pic .ptz-pic { display: none; }
+    .ptz-num { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 34px; font-weight: 700; color: #6b7c94; }
+    .ptz-pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+    .ptz-pic img:not([src]), .ptz-pic img.broken { display: none; }
+    .cam-card:fullscreen .ptz-name { padding: 8px 4px 2px; }
+    .cam-card:fullscreen .ptz-btn.no-pic .ptz-name { padding: 6px 8px; min-height: 34px; }
+    .cam-card:fullscreen .ptz-btn[aria-pressed="true"] {
+        background: rgba(255,195,92,.14); border: 2px solid #ffc35c; color: #ffc35c; padding: 5px;
+    }
+    .cam-card:fullscreen .ptz-btn[aria-pressed="true"] .ptz-glyph { color: #ffc35c; }
+
+    /* Phones: chips in the page flow under the tile; the tile's own copy only in fullscreen. */
+    .ptz-flow { padding: 0 2px; }
+    .ptz-flow .ptz-list { justify-content: flex-start; }
+    @media (max-width: 900px) {
+        .ptz-flow { display: block; }
+        .cam-card:not(:fullscreen) .ptz-controls { display: none; }
+    }
+    @media (max-width: 600px) {
+        .cam-card:fullscreen .ptz-controls { left: 12px; right: 12px; max-width: none; padding: 10px 12px 12px; }
+        .cam-card:fullscreen .ptz-head { font-size: 15px; margin-bottom: 8px; }
+        .cam-card:fullscreen .ptz-list { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .cam-card:fullscreen .ptz-btn { width: auto; min-width: 0; }
+        .cam-card.has-ptz:fullscreen .cam-label { top: 84px; bottom: auto; left: 16px; font-size: 16px; }
     }
 
     /* Fullscreen-only chrome */
@@ -294,8 +335,6 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     .cam-card:fullscreen video { object-fit: contain; }
     .cam-card:fullscreen .cam-label { font-size: 20px; padding: 10px 20px; left: 24px; bottom: 24px; }
     .cam-card:fullscreen .cam-status { top: 24px; right: 96px; font-size: 12px; padding: 7px 14px; }
-    .cam-card:fullscreen .ptz-controls { right: 24px; bottom: 24px; gap: 10px; padding: 8px; }
-    .cam-card:fullscreen .ptz-btn { width: 48px; height: 48px; font-size: 16px; }
     .cam-card:fullscreen .cam-fs-bar { display: block; }
     .cam-fs-btn {
         position: absolute;
@@ -598,7 +637,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
 {% for site in sites %}
 <div class="camera-grid site-panel{% if forloop.counter0 == active_site %} active{% endif %}{% if site.hero %} has-hero{% else %} n{{ site.streams|length }}{% endif %}" data-site="{{ forloop.counter0 }}">
     {% for stream in site.streams %}
-    <div class="cam-card{% if site.hero and forloop.first %} hero{% endif %}" data-state="connecting" data-camera-id="{{ stream.camera_id }}" data-name="{{ stream.display_name }}"{% if stream.has_mic %} data-has-mic="true"{% endif %}{% if stream.has_speaker %} data-has-speaker="true"{% endif %}{% if stream.talk_stream %} data-talk-stream="{{ stream.talk_stream }}"{% endif %}>
+    <div class="cam-card{% if site.hero and forloop.first %} hero{% endif %}{% if stream.is_ptz and stream.presets %} has-ptz{% endif %}" data-state="connecting" data-camera-id="{{ stream.camera_id }}" data-name="{{ stream.display_name }}"{% if stream.has_mic %} data-has-mic="true"{% endif %}{% if stream.has_speaker %} data-has-speaker="true"{% endif %}{% if stream.talk_stream %} data-talk-stream="{{ stream.talk_stream }}"{% endif %}>
             {% if show_events and stream.camera_id %}
             {% comment %}Cached stills are inlined (see _inline_posters) so they paint with the page;
                the others' stills load eagerly too, so switching site never shows black.{% endcomment %}
@@ -614,12 +653,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         </video-stream>
         <div class="cam-touch-overlay"></div>
         <div class="cam-stats"></div>
-        {% if stream.is_ptz and stream.ptz_presets > 0 %}
-        <div class="ptz-controls">
-            {% for i in stream.preset_range %}
-            <button class="ptz-btn" data-camera-id="{{ stream.camera_id }}" data-slot="{{ i }}">{{ i|add:1 }}</button>
-            {% endfor %}
-        </div>
+        {% if stream.is_ptz and stream.presets %}
+        {% include "cameras/_ptz_presets.html" with presets=stream.presets camera_id=stream.camera_id home=stream.ptz_home where="card" %}
         {% endif %}
         {% if stream.door_name %}{% include "cameras/_unlock_button.html" with door_name=stream.door_name %}{% endif %}
         <div class="cam-status"></div>
@@ -669,6 +704,10 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         </div>
         {% endif %}
     </div>
+    {% if stream.is_ptz and stream.presets %}
+    {% comment %}Phones: the same chips in the page flow under the tile, wrapping (no sideways strip).{% endcomment %}
+    {% include "cameras/_ptz_presets.html" with presets=stream.presets camera_id=stream.camera_id home=stream.ptz_home where="flow" %}
+    {% endif %}
     {% empty %}
     <div class="no-cameras">
         <i class="fas fa-video-slash"></i>
@@ -1765,27 +1804,105 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     document.addEventListener('fullscreenchange', () => bdhUnlock.cancelAll());
     document.querySelectorAll('.site-tab').forEach(t => t.addEventListener('click', () => bdhUnlock.cancelAll()));
 
-    // PTZ preset buttons
-    document.querySelectorAll('.ptz-btn').forEach(btn => {
-        btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const cameraId = btn.dataset.cameraId;
-            const slot = parseInt(btn.dataset.slot);
-
-            // Visual feedback - highlight active preset
-            btn.closest('.ptz-controls').querySelectorAll('.ptz-btn').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-
-            fetch('{% url "ptz_goto" %}', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRFToken': '{{ csrf_token }}',
-                },
-                body: JSON.stringify({camera_id: cameraId, slot: slot}),
-            }).catch(() => {});
+    // PTZ presets. The highlight shows where this screen last sent the camera,
+    // once the camera accepted it; 30 s after the last tap here Protect sends
+    // it home, so the highlight goes to the preset at home (if any) or clears.
+    (() => {
+        const GOTO_URL = '{% url "ptz_goto" %}';
+        const RETURN_HOME_MS = window.__ptzReturnHomeMs || 30000;  // tests shorten it
+        const SPIN_MS = 250;
+        const PIC_MIN_PX = 160;
+        const FAILED = "Couldn't move the camera. Try again.";
+        const state = {};
+        const groups = id => [...document.querySelectorAll('.ptz-controls')].filter(g => g.dataset.cameraId === id);
+        const homeOf = id => {
+            const g = groups(id).find(g => g.dataset.homeSlot !== undefined);
+            return g ? Number(g.dataset.homeSlot) : null;
+        };
+        function highlight(id, slot) {
+            state[id].active = slot;
+            groups(id).forEach(g => g.querySelectorAll('.ptz-btn').forEach(b =>
+                b.setAttribute('aria-pressed', String(slot !== null && Number(b.dataset.slot) === slot))));
+        }
+        function failed(btn) {
+            const group = btn.closest('.ptz-controls');
+            // The hub draws toasts outside the app's frame, which a fullscreen tile hides.
+            if (!document.fullscreenElement && window.bdh && bdh.toast && bdh.toast(FAILED, 'error')) return;
+            const t = group.querySelector('.ptz-toast');
+            t.textContent = FAILED;
+            t.classList.add('show');
+            clearTimeout(t._hide);
+            t._hide = setTimeout(() => t.classList.remove('show'), 4000);
+        }
+        document.querySelectorAll('.ptz-controls').forEach(g => {
+            const id = g.dataset.cameraId;
+            if (state[id]) return;
+            state[id] = {active: null, timer: 0, seq: 0};
+            highlight(id, homeOf(id));
         });
-    });
+        document.querySelectorAll('.ptz-btn').forEach(btn => {
+            btn.addEventListener('click', e => {
+                e.stopPropagation();
+                const id = btn.dataset.cameraId;
+                const slot = Number(btn.dataset.slot);
+                const s = state[id];
+                const seq = ++s.seq;
+                btn.classList.add('pending');
+                const spin = setTimeout(() => btn.classList.add('spinning'), SPIN_MS);
+                clearTimeout(s.timer);
+                s.timer = setTimeout(() => highlight(id, homeOf(id)), RETURN_HOME_MS);
+                fetch(GOTO_URL, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+                    body: JSON.stringify({camera_id: id, slot: slot}),
+                }).then(r => r.ok ? r.json() : {success: false}).catch(() => ({success: false})).then(res => {
+                    clearTimeout(spin);
+                    btn.classList.remove('pending', 'spinning');
+                    if (res && res.success === true) {
+                        if (seq === s.seq) highlight(id, slot);
+                    } else {
+                        failed(btn);
+                    }
+                });
+            });
+        });
+
+        // Tiles: chips beside the camera name, or above it when they don't fit.
+        function fitRow(card) {
+            const ctl = card.querySelector('.ptz-controls');
+            const label = card.querySelector('.cam-label');
+            if (!ctl || !label || document.fullscreenElement === card) return;
+            card.classList.remove('ptz-stack');
+            if (getComputedStyle(ctl).display === 'none') return;
+            const c = ctl.getBoundingClientRect(), l = label.getBoundingClientRect();
+            const wrapped = ctl.querySelector('.ptz-list').getBoundingClientRect().height > 60;
+            if (wrapped || c.left < l.right + 12) card.classList.add('ptz-stack');
+        }
+        // Fullscreen: pictures only on cards wide enough; loaded only then.
+        function fitPictures(card) {
+            card.querySelectorAll('.ptz-controls .ptz-btn').forEach(b => {
+                const small = b.getBoundingClientRect().width < PIC_MIN_PX;
+                b.classList.toggle('no-pic', small);
+                const img = b.querySelector('img[data-src]');
+                if (small || !img || img.getAttribute('src')) return;
+                img.addEventListener('error', () => img.classList.add('broken'), {once: true});
+                img.src = img.dataset.src;
+            });
+        }
+        const ptzCards = [...document.querySelectorAll('.cam-card.has-ptz')];
+        const fit = card => (document.fullscreenElement === card ? fitPictures : fitRow)(card);
+        if (window.ResizeObserver) {
+            const ro = new ResizeObserver(entries => entries.forEach(e => fit(e.target)));
+            ptzCards.forEach(card => ro.observe(card));
+        }
+        ptzCards.forEach(card => {
+            card.addEventListener('mouseenter', () => fitRow(card));
+            fit(card);
+        });
+        document.addEventListener('fullscreenchange', () => requestAnimationFrame(() => ptzCards.forEach(fit)));
+        document.querySelectorAll('.site-tab').forEach(t => t.addEventListener('click', () =>
+            requestAnimationFrame(() => ptzCards.forEach(fit))));
+    })();
 </script>
 {% if show_events %}
 <script src="{% static 'bdh/push.js' %}"></script>

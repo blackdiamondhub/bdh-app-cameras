@@ -1,0 +1,18 @@
+{% comment %}
+A PTZ camera's presets. where="card": inside the tile, chips on the hero (and on
+hover), picture cards in fullscreen. where="flow": under the tile on phones.
+Same words for the group label as the fullscreen heading. Pictures load only in
+fullscreen (data-src), and only on cards wide enough to show them (ptzFit).
+{% endcomment %}
+<div class="ptz-controls ptz-{{ where }}" role="group" aria-label="Point the camera at" data-camera-id="{{ camera_id }}"{% if home is not None %} data-home-slot="{{ home }}"{% endif %}>
+    {% if where == "card" %}<div class="ptz-head" aria-hidden="true">Point the camera at</div>{% endif %}
+    <div class="ptz-list">
+        {% for p in presets %}
+        <button type="button" class="ptz-btn" data-camera-id="{{ camera_id }}" data-slot="{{ p.slot }}" aria-label="{{ p.label }}" aria-pressed="false">
+            {% if where == "card" %}<span class="ptz-pic" aria-hidden="true"><span class="ptz-num">{{ p.number }}</span>{% if p.picture_url %}<img alt="" data-src="{{ p.picture_url }}">{% endif %}</span>{% endif %}
+            <span class="ptz-name"><i class="fas fa-crosshairs ptz-glyph" aria-hidden="true"></i><span class="ptz-text">{{ p.label }}</span></span>
+        </button>
+        {% endfor %}
+    </div>
+    <div class="ptz-toast" role="status"></div>
+</div>
