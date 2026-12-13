@@ -5,6 +5,8 @@ Same words for the group label as the fullscreen heading. Pictures load only in
 fullscreen (data-src), and only on cards wide enough to show them (ptzFit).
 {% endcomment %}
 <div class="ptz-controls ptz-{{ where }}" role="group" aria-label="Point the camera at" data-camera-id="{{ camera_id }}"{% if home is not None %} data-home-slot="{{ home }}"{% endif %}>
+    {# Everything a "hide presets" control would hide lives in .ptz-body; a toggle can sit beside it and point at it with aria-controls. #}
+    <div class="ptz-body" id="ptz-{{ where }}-{{ camera_id|slugify }}">
     {% if where == "card" %}<div class="ptz-head" aria-hidden="true">Point the camera at</div>{% endif %}
     <div class="ptz-list">
         {% for p in presets %}
@@ -13,6 +15,7 @@ fullscreen (data-src), and only on cards wide enough to show them (ptzFit).
             <span class="ptz-name"><i class="fas fa-crosshairs ptz-glyph" aria-hidden="true"></i><span class="ptz-text">{{ p.label }}</span></span>
         </button>
         {% endfor %}
+    </div>
     </div>
     <div class="ptz-toast" role="status"></div>
 </div>

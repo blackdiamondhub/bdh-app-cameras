@@ -308,6 +308,16 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         .cam-card:fullscreen .ptz-btn { width: auto; min-width: 0; }
         .cam-card.has-ptz:fullscreen .cam-label { top: 84px; bottom: auto; left: 16px; font-size: 16px; }
     }
+    /* Portrait phones: the letterboxed picture would sit behind the preset cards,
+       so lift it into the space above them and keep the camera arrows on it. */
+    @media (max-width: 600px) and (orientation: portrait) {
+        .cam-card.has-ptz:fullscreen video,
+        .cam-card.has-ptz:fullscreen .cam-poster,
+        .cam-card.has-ptz:fullscreen .cam-replay,
+        .cam-card.has-ptz:fullscreen .cam-still { object-position: 50% 22%; }
+        .cam-card.has-ptz:fullscreen .cam-fs-prev,
+        .cam-card.has-ptz:fullscreen .cam-fs-next { top: calc((100% - 56.25vw) * .22 + 28.125vw); }
+    }
 
     /* Fullscreen-only chrome */
     .cam-fs-bar { display: none; }
