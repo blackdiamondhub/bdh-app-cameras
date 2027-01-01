@@ -4993,6 +4993,58 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertEqual(self.driver.execute_script("return __spk"), ['pointerdown', 'pointerup'],
                          "the button's press is its own")
 
+    def test_a_control_after_the_picture_ends_the_gesture(self):
+        """A finger panning the picture, then one on a button: the pan stops there and
+        doesn't come back, even once the button finger lifts, until every finger is up.
+        No close; the button keeps its press; the next touch pans again."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        card = self._open_talk_page(bridge=False)
+        size = self._open_zoom(card)
+        self._touch_on()
+        self._zoom_in(card, size)
+        start = self._zoom(card)
+        spk = card.find_element(By.CSS_SELECTOR, '.cam-spk')
+        self.driver.execute_script("""
+            window.__spk = [];
+            for (const t of ['pointerdown', 'pointerup', 'pointercancel'])
+                arguments[0].addEventListener(t, () => __spk.push(t));
+        """, spk)
+        sx, sy = spk.rect['x'] + spk.rect['width'] / 2, spk.rect['y'] + spk.rect['height'] / 2
+        cx, cy = size[0] / 2, size[1] / 2
+        self._touch('touchStart', [(cx, cy)])
+        for k in range(1, 5):
+            self._touch('touchMove', [(cx - 15 * k, cy - 10 * k)])
+            self._frame_settle(30)
+        px, py = cx - 60, cy - 40
+        self._frame_settle()
+        panned = self._zoom(card)
+        self.assertNotEqual(panned, start, 'the picture finger pans before the button goes down')
+        self._touch('touchStart', [(px, py), (sx, sy)])     # Sound is id 1
+        self._frame_settle()
+        for k in range(1, 5):
+            self._touch('touchMove', [(px - 15 * k, py - 10 * k), (sx, sy)])
+            self._frame_settle(30)
+        self._frame_settle()
+        self.assertEqual(self._zoom(card), panned, 'a finger on a control ends the pan')
+        px, py = px - 60, py - 40
+        self._touch('touchMove', [(px, py)])                 # Sound lifts; the picture finger stays
+        for k in range(1, 5):
+            self._touch('touchMove', [(px - 15 * k, py - 10 * k)])
+            self._frame_settle(30)
+        self._frame_settle()
+        self.assertEqual(self._zoom(card), panned, 'no pan until every finger is up')
+        self._touch('touchEnd')
+        self._frame_settle()
+        self.assertEqual(self._zoom(card), panned)
+        self.assertEqual(self._fs(), card, 'it is not a tap')
+        self.assertEqual(self.driver.execute_script("return __spk"), ['pointerdown', 'pointerup'],
+                         "the button's press is its own")
+        self._drag((cx, cy), (cx - 80, cy - 60), steps=6)
+        WebDriverWait(self.driver, 3).until(lambda d: self._zoom(card) != panned,
+                                            'a fresh touch pans again')
+
     def test_cancel_capture_loss_and_reset_end_the_touch(self):
         """A cancelled touch, one that loses its capture, and one under way when something
         resets the zoom: each stops driving the picture, and the next gesture starts clean."""
@@ -5178,16 +5230,16 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self._tap(pill.rect['x'] + 20, pill.rect['y'] + 20)
         WebDriverWait(self.driver, 3).until(lambda d: not self._zoomed(card))
 
-    def _phone(self):
-        """A 390x844 phone. Headless fullscreen takes the screen's size, so the screen is a
-        phone's too. The real window stays bigger than the emulated viewport, so every point
-        of it is on the real surface."""
+    def _phone(self, w=390, h=844):
+        """A phone (390x844, or 844x390 on its side). Headless fullscreen takes the screen's
+        size, so the screen is a phone's too. The real window stays bigger than the emulated
+        viewport, so every point of it is on the real surface."""
         orig = self.driver.get_window_size()
         self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
-        self.driver.set_window_size(600, 1100)
+        self.driver.set_window_size(w + 210, h + 256)
         self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
-            'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': False,
-            'screenWidth': 390, 'screenHeight': 844})
+            'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': False,
+            'screenWidth': w, 'screenHeight': h})
         self.addCleanup(self.driver.execute_cdp_cmd, 'Emulation.clearDeviceMetricsOverride', {})
 
     def test_phone_grid_swipe_scrolls(self):
@@ -5211,22 +5263,41 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                                             'a swipe on a tile at 1x must scroll the page')
         self.assertIsNone(self._fs(), 'a swipe is not a tap')
 
-    def test_phone_enlarged_pill(self):
-        """390 px enlarged: a pinch zooms, and the pill is the short phone one without the level."""
+    def _phone_pill(self, w, h):
+        """Enlarged on a phone and zoomed: the pill is the short one ("Reset", no level, the
+        full name kept for screen readers) and stays 8 px or more clear of the status label
+        at its widest (RECONNECTING)."""
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
 
-        self._phone()
+        self._phone(w, h)
         card = self._open_ptz_page(others=['Doorbell', 'Backyard'])
         self._touch_on()
         size = self._open_zoom(card)
-        self.assertEqual(size, [390, 844])
+        self.assertEqual(size, [w, h])
         self._zoom_in(card, size, 100, 200)
         WebDriverWait(self.driver, 3).until(lambda d: self._shown(card, '.cam-zoom-pill'))
         pill = card.find_element(By.CSS_SELECTOR, '.cam-zoom-pill')
         self.assertEqual(pill.rect['height'], 48)
-        self.assertEqual(pill.text, 'Reset zoom')
         self.assertEqual(pill.rect['x'], 16)
+        self.assertEqual(pill.text, 'Reset')
+        self.assertRegex(pill.get_attribute('aria-label'), r'^Reset zoom, now [\d.]+ times$')
+        self.driver.execute_script("arguments[0].dataset.state = 'reconnecting'", card)
+        b = self.driver.execute_script("""
+            const r = s => arguments[0].querySelector(s).getBoundingClientRect();
+            const p = r('.cam-zoom-pill'), t = r('.cam-status');
+            return {gap: t.left - p.right, rows: p.top < t.bottom && t.top < p.bottom,
+                    label: getComputedStyle(arguments[0].querySelector('.cam-status'), '::after').content};
+        """, card)
+        self.assertEqual(b['label'], '"RECONNECTING"')
+        if b['rows']:
+            self.assertGreaterEqual(b['gap'], 8, b)
+
+    def test_phone_enlarged_pill(self):
+        self._phone_pill(390, 844)
+
+    def test_phone_landscape_enlarged_pill(self):
+        self._phone_pill(844, 390)
 
 
 class HomepageStatusTests(TestCase):

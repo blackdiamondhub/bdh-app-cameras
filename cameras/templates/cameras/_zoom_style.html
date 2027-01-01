@@ -15,10 +15,11 @@ solid, no blur (it sits over live video; README "Display performance"), no glyph
     .cam-zoom-pill .cz-level { color: #c3d0e0; font-variant-numeric: tabular-nums; }
     @keyframes cz-fade { from { opacity: 0; } }
     @media (prefers-reduced-motion: reduce) { .cam-zoom-pill { animation: none; } }
-    /* Phones: shorter, and the action only (with the level it would run into RECONNECTING). */
+    /* Phones (portrait, or landscape by height): shorter, and "Reset" only, no level
+       (the full pill would run into RECONNECTING). The aria-label keeps the full text. */
     @media (max-width: 600px), (max-height: 500px) {
         .cam-zoom-pill { height: 48px; padding: 0 16px; font-size: 16px; left: 16px; }
-        .cam-zoom-pill .cz-level { display: none; }
+        .cam-zoom-pill .cz-level, .cam-zoom-pill .cz-word { display: none; }
     }
     /* The picture surface. Each page sets touch-action: none only where zoom is on
        (the enlarged view, the pop-up), so grid tiles still scroll the page. */

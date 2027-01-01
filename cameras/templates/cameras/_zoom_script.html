@@ -90,12 +90,18 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
         // scrubber): while any is, no touch on the picture becomes a gesture or a tap.
         const elsewhere = new Set();
         let surfaces = [];
+        const stops = [];   // each view's "end the touch under way"
         function watchElsewhere() {
             const onSurface = t => surfaces.some(s => s.contains(t));
             addEventListener('pointerdown', e => {
                 // A primary pointer means no other touch is down: forget any we never saw end.
                 if (e.isPrimary) elsewhere.clear();
-                if (e.pointerType !== 'mouse' && !onSurface(e.target)) elsewhere.add(e.pointerId);
+                if (e.pointerType !== 'mouse' && !onSurface(e.target)) {
+                    elsewhere.add(e.pointerId);
+                    // Picture first, control second: the gesture ends here, and nothing
+                    // pans or pinches again until every finger is up.
+                    stops.forEach(f => f());
+                }
             }, true);
             const gone = e => elsewhere.delete(e.pointerId);
             addEventListener('pointerup', gone, true);
@@ -248,6 +254,16 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
                 if (pts.size) rebase();
                 else g = null;
             }
+            // A finger went down on a control: keep the view, end this touch's gesture;
+            // the fingers still on the picture drive nothing and make no tap.
+            stops.push(() => {
+                if (!seq || !pts.size) return;
+                flush();
+                seq.dead = seq.multi = seq.moved = true;
+                g = null;
+                dragOff();
+                if (view.s > 1 && view.s < SNAP) toOne();
+            });
             // The browser took the touch (a scroll), or the pointer lost its capture
             // mid-touch: stop following it, and it's never a tap.
             function lost(e) {

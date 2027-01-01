@@ -85,7 +85,7 @@ repainting animations stall WebRTC video decode. See README "Display performance
 <video-stream class="cam-main" data-stream-name="{{ stream }}" data-mode="{{ video_mode }}" data-fallback-mode="mse"></video-stream>
 {% if has_mic %}<video-stream class="cam-audio" data-stream-name="{{ stream }}"></video-stream>{% endif %}
 <div class="cam-touch-overlay cam-zoom-surface"></div>
-<button type="button" class="cam-zoom-pill" aria-label="Reset zoom, now 1 times"><span class="cz-level">1×</span><span>Reset zoom</span></button>
+<button type="button" class="cam-zoom-pill" aria-label="Reset zoom, now 1 times"><span class="cz-level">1×</span><span>Reset<span class="cz-word"> zoom</span></span></button>
 {% if has_mic %}<button type="button" class="cam-spk" aria-label="Sound"><svg class="spk-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg><svg class="spk-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.6 3 2.7-2.7-1.4-1.4-2.7 2.7-2.7-2.7-1.4 1.4 2.7 2.7-2.7 2.7 1.4 1.4 2.7-2.7 2.7 2.7 1.4-1.4z"/></svg></button>{% endif %}
 {% if talk_stream %}<div class="cam-talk-ring"></div>
 <div class="cam-talk-pill"><span class="talk-bars"><span></span><span></span><span></span><span></span><span></span></span><span class="talk-label">Talking</span><span class="talk-timer">0:00</span></div>
