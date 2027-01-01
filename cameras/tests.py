@@ -2557,8 +2557,24 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         )
 
     def setUp(self):
+        if CameraStreamSeleniumTests._touched:
+            self._fresh_tab()
         self.driver.get('about:blank')
         self._reset_browser()
+
+    # Set by _touch_on. After a pinch, headless Chrome can stop giving CDP touches to any
+    # later page in that tab (they arrive as a bare click, no touch or pointer events); it
+    # survives navigation and switching touch emulation off and on. A new tab doesn't have it.
+    _touched = False
+
+    def _fresh_tab(self):
+        old = self.driver.current_window_handle
+        self.driver.switch_to.new_window('tab')
+        new = self.driver.current_window_handle
+        self.driver.switch_to.window(old)
+        self.driver.close()
+        self.driver.switch_to.window(new)
+        CameraStreamSeleniumTests._touched = False
 
     def _reset_browser(self):
         """Forget every cookie and the live server's storage.
@@ -2587,6 +2603,26 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.driver.get(f'{self.live_server_url}/no-such-page/')  # any page on the origin
         self.assertEqual(self.driver.execute_script("return localStorage.length"), 0)
         self.driver.get('about:blank')
+
+    def test_touch_reaches_the_next_test_after_a_pinch(self):
+        """The class of the zoom-test flake: a pinch on one page left CDP touches arriving at
+        the next test's page as a bare click, with no touch or pointer events."""
+        import time
+
+        self._popup_poster_open(stream_name='no_such_stream')
+        self._touch_on()
+        size = self.driver.execute_script("return [innerWidth, innerHeight]")
+        self._pinch((size[0] / 2, size[1] / 2), 200, 400)
+        self.doCleanups()
+        self.tearDown()
+        self.setUp()
+        card = self._open_talk_page(bridge=False)
+        self._touch_on()
+        r = card.rect
+        self._tap(r['x'] + r['width'] / 2, r['y'] + r['height'] / 2)
+        time.sleep(.5)
+        log = self.driver.execute_script("return __czlog")
+        self.assertTrue(any(s.startswith('pointerdown:') and ':touch:' in s for s in log), log)
 
     def tearDown(self):
         # Leave the camera page before Django flushes the DB: its timers keep
@@ -4551,9 +4587,13 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
     # handling as on the wall display or a phone.
 
     def _touch_on(self, points=5):
+        CameraStreamSeleniumTests._touched = True
         self.driver.execute_cdp_cmd('Emulation.setTouchEmulationEnabled',
                                     {'enabled': True, 'maxTouchPoints': points})
         self.addCleanup(self.driver.execute_cdp_cmd, 'Emulation.setTouchEmulationEnabled', {'enabled': False})
+        # Runs first (cleanups are LIFO): a finger a failed step left down makes Chrome drop
+        # every later CDP touch in this browser, which is shared by the tests that follow.
+        self.addCleanup(self._lift)
         # A short trail of pointer events for failure messages.
         self.driver.execute_script("""
             window.__czlog = [];
@@ -4568,8 +4608,13 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         """)
 
     def _touch(self, kind, points=()):
+        self._fingers = len(points) if kind in ('touchStart', 'touchMove') else 0
         self.driver.execute_cdp_cmd('Input.dispatchTouchEvent', {
             'type': kind, 'touchPoints': [{'x': x, 'y': y, 'id': i} for i, (x, y) in enumerate(points)]})
+
+    def _lift(self):
+        if getattr(self, '_fingers', 0):
+            self._touch('touchCancel')
 
     def _pinch(self, centre, d0, d1, steps=6, lift=True, shift=(0, 0)):
         """Two fingers side by side around centre, from d0 to d1 px apart, the
@@ -4619,7 +4664,8 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
             card.find_element(By.CSS_SELECTOR, '.cam-touch-overlay').click()
             self._wait_fullscreen_handled(seen, card)
         WebDriverWait(self.driver, 20).until(
-            lambda d: card.get_attribute('data-state') == 'live', 'the camera never went live')
+            lambda d: d.execute_script("return !!arguments[0]._zoomLive", card),
+            'the enlarged camera never showed a live frame')
         # Let the fullscreen resize reach the compositor before any touch.
         self.driver.execute_script("return new Promise(r => requestAnimationFrame(() => requestAnimationFrame("
                                    "() => setTimeout(r, 300))))")
@@ -4847,6 +4893,163 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self.assertEqual(self._zoom(card), before, 'a third finger cancels the pinch, keeps the zoom')
         self.assertEqual(self._fs(), card)
 
+    # Holds back every video frame callback, so players play (the badge says LIVE)
+    # but never mark a presented frame (.has-frame), until __releaseFrames().
+    HOLD_FRAMES = """
+        (() => {
+            const orig = HTMLVideoElement.prototype.requestVideoFrameCallback;
+            if (!orig) return;
+            window.__held = [];
+            window.__holdFrames = true;
+            HTMLVideoElement.prototype.requestVideoFrameCallback = function (cb) {
+                if (window.__holdFrames) { window.__held.push([this, cb]); return 0; }
+                return orig.call(this, cb);
+            };
+            window.__releaseFrames = () => {
+                window.__holdFrames = false;
+                for (const [v, cb] of window.__held.splice(0)) orig.call(v, cb);
+            };
+        })();
+    """
+
+    def _frame_settle(self, ms=150):
+        self.driver.execute_script(
+            f"return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, {ms}))))")
+
+    def test_zoom_waits_for_a_visible_frame(self):
+        """Playing isn't showing: with LIVE on the badge but no frame presented yet, a pinch
+        does nothing; the first presented frame arms it."""
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        sid = self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument',
+                                          {'source': self.HOLD_FRAMES})['identifier']
+        self.addCleanup(self.driver.execute_cdp_cmd, 'Page.removeScriptToEvaluateOnNewDocument', {'identifier': sid})
+        card = self._open_talk_page(bridge=False)
+        WebDriverWait(self.driver, 20).until(lambda d: card.get_attribute('data-state') == 'live',
+                                             'the player never started')
+        self.assertFalse(self.driver.execute_script(
+            "return arguments[0].querySelector('video-stream').classList.contains('has-frame')", card))
+        self._frame_settle(300)
+        self._touch_on()
+        size = self.driver.execute_script(
+            "const r = arguments[0].getBoundingClientRect(); return [r.width, r.height];", card)
+        self._pinch((size[0] / 2, size[1] / 2), 200, 400)
+        self._frame_settle()
+        self.assertEqual(self._zoom(card)['s'], 1, 'no zoom before a frame shows')
+        self.assertEqual(self._fs(), card, 'and no close')
+
+        self.driver.execute_script("__releaseFrames()")
+        size = self._open_zoom(card)
+        self._zoom_in(card, size)
+
+    def test_two_fingers_moving_together_do_not_pan(self):
+        """Two fingers that move in the same input sample, their gap changing by less than
+        16 px, neither pan nor zoom, however far they go."""
+        card = self._open_talk_page(bridge=False)
+        size = self._open_zoom(card)
+        self._touch_on()
+        self._zoom_in(card, size)
+        before = self._zoom(card)
+        cx, cy = size[0] / 2, size[1] / 2
+        self._touch('touchStart', [(cx - 100, cy), (cx + 100, cy)])
+        for k in (1, 2, 3):
+            # Both fingers 40 px right and 24 px down a sample, the gap 200 -> 210.
+            self._touch('touchMove', [(cx - 100 + 40 * k, cy + 24 * k), (cx + 110 + 40 * k, cy + 24 * k)])
+            self._frame_settle(30)
+        self._touch('touchEnd')
+        self.assertEqual(self._zoom(card), before)
+        self.assertEqual(self._fs(), card)
+
+    def test_a_finger_on_a_control_arms_nothing(self):
+        """A finger down on a button first, then one dragging over the picture: no pan, no
+        pinch, no close, and the button keeps its press."""
+        from selenium.webdriver.common.by import By
+
+        card = self._open_talk_page(bridge=False)
+        size = self._open_zoom(card)
+        self._touch_on()
+        self._zoom_in(card, size)
+        before = self._zoom(card)
+        spk = card.find_element(By.CSS_SELECTOR, '.cam-spk')
+        self.driver.execute_script("""
+            window.__spk = [];
+            for (const t of ['pointerdown', 'pointerup', 'pointercancel'])
+                arguments[0].addEventListener(t, () => __spk.push(t));
+        """, spk)
+        sx, sy = spk.rect['x'] + spk.rect['width'] / 2, spk.rect['y'] + spk.rect['height'] / 2
+        cx, cy = size[0] / 2, size[1] / 2
+        self._touch('touchStart', [(sx, sy)])
+        self._touch('touchStart', [(sx, sy), (cx, cy)])
+        for k in range(1, 5):
+            self._touch('touchMove', [(sx, sy), (cx + 20 * k, cy + 15 * k)])
+            self._frame_settle(30)
+        self._touch('touchMove', [(sx, sy)])   # the picture finger (id 1) lifts first
+        self._frame_settle()
+        self.assertEqual(self._zoom(card), before, 'a finger on a control arms no gesture')
+        self._touch('touchEnd')
+        self._frame_settle()
+        self.assertEqual(self._zoom(card), before)
+        self.assertEqual(self._fs(), card)
+        self.assertEqual(self.driver.execute_script("return __spk"), ['pointerdown', 'pointerup'],
+                         "the button's press is its own")
+
+    def test_cancel_capture_loss_and_reset_end_the_touch(self):
+        """A cancelled touch, one that loses its capture, and one under way when something
+        resets the zoom: each stops driving the picture, and the next gesture starts clean."""
+        card = self._open_talk_page(bridge=False)
+        size = self._open_zoom(card)
+        self._touch_on()
+        self.driver.execute_script(
+            "arguments[0].querySelector('.cam-touch-overlay').addEventListener('pointerdown',"
+            " e => { window.__czId = e.pointerId; })", card)
+        self._zoom_in(card, size)
+        cx, cy = size[0] / 2, size[1] / 2
+
+        def pan_start():
+            self._touch('touchStart', [(cx, cy)])
+            self._touch('touchMove', [(cx + 30, cy + 20)])
+            self._frame_settle(30)
+            self._touch('touchMove', [(cx + 60, cy + 40)])
+            self._frame_settle(30)
+            self.assertIn('cam-zoom-drag', card.get_attribute('class'))
+            return self._zoom(card)
+
+        # Cancelled by the browser.
+        pan_start()
+        self._touch('touchCancel')
+        self._frame_settle()
+        self.assertNotIn('cam-zoom-drag', card.get_attribute('class'))
+        self.assertEqual(self._fs(), card)
+
+        # Capture lost mid-pan: that finger drives nothing more.
+        at = pan_start()
+        self.driver.execute_script(
+            "arguments[0].querySelector('.cam-touch-overlay').releasePointerCapture(window.__czId)", card)
+        self._touch('touchMove', [(cx + 120, cy + 80)])
+        self._frame_settle(30)
+        self._touch('touchMove', [(cx + 160, cy + 100)])
+        self._frame_settle()
+        self.assertEqual(self._zoom(card), at, 'a finger that lost its capture does not pan')
+        self.assertNotIn('cam-zoom-drag', card.get_attribute('class'))
+        self._touch('touchEnd')
+        self._frame_settle()
+        self.assertEqual(self._fs(), card, 'and is never a tap')
+
+        # Reset mid-pan (a preset, the screensaver): the drag ends with it.
+        pan_start()
+        self.driver.execute_script("arguments[0]._zoom.reset()", card)
+        self._frame_settle(30)
+        self.assertNotIn('cam-zoom-drag', card.get_attribute('class'))
+        self._touch('touchMove', [(cx + 120, cy + 80)])
+        self._frame_settle()
+        self.assertEqual(self._zoom(card), {'s': 1, 'x': 0, 'y': 0})
+        self._touch('touchEnd')
+        self._frame_settle()
+        self.assertEqual(self._fs(), card, 'the rest of that touch is not a tap')
+
+        # The next gesture starts clean.
+        self._zoom_in(card, size)
+
     def test_zoom_resets(self):
         """Back to 1x on: the screensaver (not its end), a preset move, replay, previous/next and
         closing. Replay turns gestures off. Every open starts at 1x."""
@@ -4975,21 +5178,25 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self._tap(pill.rect['x'] + 20, pill.rect['y'] + 20)
         WebDriverWait(self.driver, 3).until(lambda d: not self._zoomed(card))
 
-    def test_phone_grid_scrolls_and_phone_pill(self):
-        """390 px: a swipe on a tile still scrolls the page (zoom is only in the enlarged view);
-        enlarged, the pill is the short phone one without the level."""
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
-
+    def _phone(self):
+        """A 390x844 phone. Headless fullscreen takes the screen's size, so the screen is a
+        phone's too. The real window stays bigger than the emulated viewport, so every point
+        of it is on the real surface."""
         orig = self.driver.get_window_size()
         self.addCleanup(self.driver.set_window_size, orig['width'], orig['height'])
-        self.driver.set_window_size(390, 844)
-        # Headless fullscreen takes the screen's size: make the screen a phone's too.
+        self.driver.set_window_size(600, 1100)
         self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
             'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': False,
             'screenWidth': 390, 'screenHeight': 844})
         self.addCleanup(self.driver.execute_cdp_cmd, 'Emulation.clearDeviceMetricsOverride', {})
-        card = self._open_ptz_page(others=['Doorbell', 'Backyard', 'Garage', 'Deck', 'Driveway'])
+
+    def test_phone_grid_swipe_scrolls(self):
+        """390 px: a swipe on a tile still scrolls the page (zoom is only in the enlarged view)."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._phone()
+        self._open_ptz_page(others=['Doorbell', 'Backyard', 'Garage', 'Deck', 'Driveway'])
         self._touch_on()
         tile = self.driver.find_element(By.CSS_SELECTOR, '.cam-card[data-camera-id="other1"]')
         self.assertEqual(self.driver.execute_script(
@@ -5004,12 +5211,16 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
                                             'a swipe on a tile at 1x must scroll the page')
         self.assertIsNone(self._fs(), 'a swipe is not a tap')
 
-        self.driver.execute_script("window.scrollTo(0, 0); document.body.scrollTop = 0")
-        size = self._open_zoom(card)
-        # Re-arm touch input after the swipe and the fullscreen switch (headless otherwise
-        # sometimes drops the next CDP touches at this metrics override).
-        self.driver.execute_cdp_cmd('Emulation.setTouchEmulationEnabled', {'enabled': False})
+    def test_phone_enlarged_pill(self):
+        """390 px enlarged: a pinch zooms, and the pill is the short phone one without the level."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self._phone()
+        card = self._open_ptz_page(others=['Doorbell', 'Backyard'])
         self._touch_on()
+        size = self._open_zoom(card)
+        self.assertEqual(size, [390, 844])
         self._zoom_in(card, size, 100, 200)
         WebDriverWait(self.driver, 3).until(lambda d: self._shown(card, '.cam-zoom-pill'))
         pill = card.find_element(By.CSS_SELECTOR, '.cam-zoom-pill')

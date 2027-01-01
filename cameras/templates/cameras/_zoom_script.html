@@ -11,7 +11,7 @@ window.bdhZoom:
       media()   {w, h} of the picture shown (videoWidth/Height), or null
       position() {x, y}, the picture's object-position as fractions (0.5 = centred)
       enabled() whether gestures may start now (live picture, not replay)
-  zoom.reset(animate)  back to 1x (animate: the pill's 200 ms ease)
+  zoom.reset(animate)  back to 1x (animate: the pill's 200 ms ease); ends any touch under way
   zoom.tapCloses()     the touch that just ended was a plain tap at 1x
   zoom.plainTap()      the touch that just ended was a plain tap (any zoom)
   zoom.view()          {s, x, y}
@@ -86,14 +86,32 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
         const dist = p => Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
         const mid = p => ({x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2});
 
+        // Pointers down anywhere but a zoom surface (a button, the presets, the
+        // scrubber): while any is, no touch on the picture becomes a gesture or a tap.
+        const elsewhere = new Set();
+        let surfaces = [];
+        function watchElsewhere() {
+            const onSurface = t => surfaces.some(s => s.contains(t));
+            addEventListener('pointerdown', e => {
+                // A primary pointer means no other touch is down: forget any we never saw end.
+                if (e.isPrimary) elsewhere.clear();
+                if (e.pointerType !== 'mouse' && !onSurface(e.target)) elsewhere.add(e.pointerId);
+            }, true);
+            const gone = e => elsewhere.delete(e.pointerId);
+            addEventListener('pointerup', gone, true);
+            addEventListener('pointercancel', gone, true);
+        }
+
         function attach(o) {
             const host = o.host, surface = o.surface, pill = o.pill;
+            if (!surfaces.length) watchElsewhere();
+            surfaces.push(surface);
             const enabled = () => !!(o.enabled ? o.enabled() : true);
             let view = {s: 1, x: 0, y: 0};
             const pts = new Map();   // pointerId -> {x, y, x0, y0} (client px)
             let seq = null;          // this touch: {moved, multi, dead}
             let g = null;            // the gesture under way: pan or pinch
-            let raf = 0, easeTID = 0, wheelTID = 0;
+            let raf = 0, stepRaf = 0, easeTID = 0, wheelTID = 0;
 
             // The frame in client px (the host may be scaled by a press effect).
             function frame() {
@@ -103,11 +121,13 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
             }
             const local = (f, p) => ({x: (p.x - f.left) / f.k, y: (p.y - f.top) / f.k});
 
-            function set(v) {
+            // now: render in this frame (the gesture step already runs in one).
+            function set(v, now) {
                 const f = frame();
                 const pos = o.position ? o.position() : {x: 0.5, y: 0.5};
                 view = clamp(v, f, contentRect(f, o.media ? o.media() : null, pos), pos);
-                if (!raf) raf = requestAnimationFrame(render);
+                if (now) { cancelAnimationFrame(raf); render(); }
+                else if (!raf) raf = requestAnimationFrame(render);
             }
             function render() {
                 raf = 0;
@@ -121,7 +141,9 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
                 if (el && el.textContent !== level + '×') el.textContent = level + '×';
                 pill.setAttribute('aria-label', `Reset zoom, now ${level} times`);
             }
-            function reset(animate) {
+            const dragOff = () => { if (host.classList.contains('cam-zoom-drag')) host.classList.remove('cam-zoom-drag'); };
+            // The picture back to 1x (the snap below 1.15x; the fingers carry on).
+            function toOne(animate) {
                 clearTimeout(easeTID);
                 if (host.classList.contains('cam-zoom-ease')) host.classList.remove('cam-zoom-ease');
                 if (animate && view.s > 1 && !reduced()) {
@@ -133,6 +155,17 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
                 cancelAnimationFrame(raf);
                 render();
             }
+            // Reset from outside (close, previous/next, a preset, replay, the screensaver,
+            // the pill): also ends the touch under way, so its fingers drive nothing more
+            // and what's left of it is never a tap.
+            function reset(animate) {
+                cancelAnimationFrame(stepRaf);
+                stepRaf = 0;
+                pts.clear();
+                if (seq) seq.dead = seq.moved = true;
+                dragOff();
+                toOne(animate);
+            }
 
             // Fingers changed: start over from the current view and positions.
             function rebase() {
@@ -143,16 +176,55 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
                 else if (p.length === 2) g = {kind: 'pinch', base: {...view}, m: mid(p), d: dist(p), live: false};
             }
 
+            // The gesture acts once per frame on every finger's latest position, so two
+            // fingers that moved in the same input sample are judged as a pair: moving
+            // together at a constant gap is two fingers resting, not a pinch or a pan.
+            function step() {
+                stepRaf = 0;
+                if (!g) return;
+                const f = frame();
+                const p = [...pts.values()];
+                if (g.kind === 'pan') {
+                    if (p.length !== 1) return;
+                    if (!g.live) {
+                        if (!seq.moved) return;
+                        g.live = true;
+                    }
+                    if (g.base.s <= 1) return;  // at 1x a drag does nothing
+                    host.classList.add('cam-zoom-drag');
+                    set({s: g.base.s, x: g.base.x + (p[0].x - g.a.x) / f.k, y: g.base.y + (p[0].y - g.a.y) / f.k}, true);
+                    return;
+                }
+                if (p.length !== 2) return;
+                const d = dist(p);
+                if (!g.live) {
+                    if (Math.abs(d - g.d) < PINCH_SLOP) return;  // two fingers resting
+                    g.live = true;
+                }
+                const s = Math.min(MAX, Math.max(1, g.base.s * d / g.d));
+                set(zoomAbout(g.base, s, local(f, g.m), local(f, mid(p))), true);
+            }
+            // Apply moves not yet stepped, before the fingers change.
+            function flush() {
+                if (!stepRaf) return;
+                cancelAnimationFrame(stepRaf);
+                step();
+            }
+
             surface.addEventListener('pointerdown', e => {
                 if (e.pointerType === 'mouse' && e.button !== 0) return;
                 // A primary pointer starts a new touch: drop any pointer whose up we
                 // never saw (it ended off the surface, or across the fullscreen switch).
                 if (e.isPrimary) pts.clear();
+                flush();
                 if (!pts.size) seq = {moved: false, multi: false, dead: false};
                 pts.set(e.pointerId, {x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY});
                 if (pts.size > 1) seq.multi = true;
                 // A third finger is the stats toggle: stop, keep the zoom.
                 if (pts.size > 2) seq.dead = true;
+                // A finger already down on a button or panel: that control keeps its
+                // press or hold, and this touch is neither a gesture nor a tap.
+                if (elsewhere.size) seq.dead = seq.multi = true;
                 if (enabled() && e.pointerType === 'mouse') {
                     try { surface.setPointerCapture(e.pointerId); } catch (err) { /* gone */ }
                 }
@@ -164,42 +236,27 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
                 p.x = e.clientX;
                 p.y = e.clientY;
                 if (!seq.moved && Math.hypot(p.x - p.x0, p.y - p.y0) > PAN_SLOP) seq.moved = true;
-                if (!g) return;
-                const f = frame();
-                if (g.kind === 'pan') {
-                    if (!g.live) {
-                        if (!seq.moved) return;
-                        g.live = true;
-                    }
-                    if (g.base.s <= 1) return;  // at 1x a drag does nothing
-                    host.classList.add('cam-zoom-drag');
-                    set({s: g.base.s, x: g.base.x + (p.x - g.a.x) / f.k, y: g.base.y + (p.y - g.a.y) / f.k});
-                    return;
-                }
-                const two = [...pts.values()];
-                const d = dist(two);
-                if (!g.live) {
-                    if (Math.abs(d - g.d) < PINCH_SLOP) return;  // two fingers resting
-                    g.live = true;
-                }
-                const s = Math.min(MAX, Math.max(1, g.base.s * d / g.d));
-                set(zoomAbout(g.base, s, local(f, g.m), local(f, mid(two))));
+                if (g && !stepRaf) stepRaf = requestAnimationFrame(step);
             });
             function up(e) {
-                if (!pts.delete(e.pointerId)) return;
-                host.classList.remove('cam-zoom-drag');
+                if (!pts.has(e.pointerId)) return;
+                flush();
+                pts.delete(e.pointerId);
+                dragOff();
                 // Letting go below 1.15x goes back to 1x (and tap-to-close returns).
-                if (view.s > 1 && view.s < SNAP) reset();
+                if (view.s > 1 && view.s < SNAP) toOne();
                 if (pts.size) rebase();
                 else g = null;
             }
-            surface.addEventListener('pointerup', up);
-            surface.addEventListener('pointercancel', e => {
-                // The browser took the touch (a scroll): never a tap.
+            // The browser took the touch (a scroll), or the pointer lost its capture
+            // mid-touch: stop following it, and it's never a tap.
+            function lost(e) {
                 if (seq && pts.has(e.pointerId)) seq.moved = true;
                 up(e);
-            });
-            surface.addEventListener('lostpointercapture', e => { if (e.pointerType === 'mouse') up(e); });
+            }
+            surface.addEventListener('pointerup', up);
+            surface.addEventListener('pointercancel', lost);
+            surface.addEventListener('lostpointercapture', lost);
 
             // Desktop: the wheel zooms about the pointer, ~1.25x a notch; a
             // trackpad pinch (ctrl+wheel) zooms smoothly.
@@ -213,7 +270,7 @@ The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
                 const s = Math.min(MAX, Math.max(1, view.s * Math.exp(-dy * rate)));
                 set(zoomAbout(view, s, at, at));
                 clearTimeout(wheelTID);
-                wheelTID = setTimeout(() => { if (view.s > 1 && view.s < SNAP) reset(); }, 300);
+                wheelTID = setTimeout(() => { if (view.s > 1 && view.s < SNAP) toOne(); }, 300);
             }, {passive: false});
 
             if (pill) {
