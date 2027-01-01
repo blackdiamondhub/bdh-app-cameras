@@ -162,11 +162,15 @@ repainting animations stall WebRTC video decode. See README "Display performance
     // Pinch-to-zoom (#137): same gestures as the Cameras page's enlarged view,
     // once the picture is live. Zoom doesn't hold the pop-up open.
 {% include "cameras/_zoom_script.html" %}
+    // From the first live frame on; a reconnect keeps the last frame, and the zoom.
+    let zoomLive = document.body.dataset.state === 'live';
+    new MutationObserver(() => { if (document.body.dataset.state === 'live') zoomLive = true; })
+        .observe(document.body, {attributes: true, attributeFilter: ['data-state']});
     card._zoom = bdhZoom.attach({
         surface: card.querySelector('.cam-touch-overlay'),
         host: card,
         pill: card.querySelector('.cam-zoom-pill'),
-        enabled: () => document.body.dataset.state !== 'connecting',
+        enabled: () => zoomLive,
         media: () => {
             for (const sel of ['video-stream.cam-main.has-frame', 'video-stream.cam-low', 'video-stream.cam-main']) {
                 const v = card.querySelector(sel)?.video;

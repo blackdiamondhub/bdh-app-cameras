@@ -1843,8 +1843,9 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             surface: overlay,
             host: card,
             pill: card.querySelector('.cam-zoom-pill'),
-            // Live picture only: not while the first frame is coming, not in replay.
-            enabled: () => document.fullscreenElement === card && card.dataset.state !== 'connecting'
+            // Live picture only: not until this open's first frame, not in replay. A
+            // reconnect later keeps the last frame up, and the zoom with it.
+            enabled: () => document.fullscreenElement === card && card._zoomLive
                 && !card.classList.contains('replaying') && !card.classList.contains('scrubbing'),
             media: () => {
                 const v = shownVideo(card);
@@ -1857,15 +1858,26 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
                 return bdhZoom.parsePosition(el ? getComputedStyle(el).objectPosition : '');
             },
         });
-        // Replay and the scrubber's stills show at 1x.
+        // Replay and the scrubber's stills show at 1x (reset once, on the way in: the
+        // reset itself touches the class list).
+        let away = false;
+        card._zoomLive = false;
         new MutationObserver(() => {
-            if (card.classList.contains('replaying') || card.classList.contains('scrubbing')) card._zoom.reset();
-        }).observe(card, {attributes: true, attributeFilter: ['class']});
+            const now = card.classList.contains('replaying') || card.classList.contains('scrubbing');
+            if (now && !away) card._zoom.reset();
+            away = now;
+            if (document.fullscreenElement === card && card.dataset.state === 'live') card._zoomLive = true;
+        }).observe(card, {attributes: true, attributeFilter: ['class', 'data-state']});
     });
     function resetZoom(card) { if (card && card._zoom) card._zoom.reset(); }
-    // Every open starts at 1x: closing, Esc/Back and previous/next all change the fullscreen element.
-    document.addEventListener('fullscreenchange', () => document.querySelectorAll('.cam-card').forEach(resetZoom));
-    if (window.bdh && bdh.on) {
+    // Every open starts at 1x, and waits for a frame: closing, Esc/Back and previous/next all
+    // change the fullscreen element.
+    document.addEventListener('fullscreenchange', () => document.querySelectorAll('.cam-card').forEach(card => {
+        resetZoom(card);
+        card._zoomLive = document.fullscreenElement === card && card.dataset.state === 'live';
+    }));
+    // The screensaver (the wall display's only) starts every camera back at 1x; its end doesn't.
+    if (window.BDHDisplay && window.bdh && bdh.on) {
         bdh.on('screensaver', d => {
             if (d && d.on === false) return;
             document.querySelectorAll('.cam-card').forEach(resetZoom);
