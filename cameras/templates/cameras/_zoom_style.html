@@ -1,0 +1,28 @@
+{% comment %}
+Pinch-to-zoom (issue #137): the "Reset zoom" pill and the shared classes set by
+_zoom_script.html. Include inside a <style>; each page says which layers carry
+the transform and where the pill sits. Same look as the fullscreen "Views" pill:
+solid, no blur (it sits over live video; README "Display performance"), no glyph.
+{% endcomment %}
+    .cam-zoom-pill {
+        display: none; position: absolute; z-index: 3; top: 16px; left: 24px;
+        height: 56px; padding: 0 22px; gap: 12px; align-items: center; box-sizing: border-box;
+        border-radius: 14px; background: rgba(10,18,28,.82); border: 1px solid rgba(255,255,255,.12);
+        color: #fff; font-family: inherit; font-size: 20px; font-weight: 600; line-height: 1;
+        white-space: nowrap; cursor: pointer; -webkit-tap-highlight-color: transparent;
+        animation: cz-fade .15s ease-out;
+    }
+    .cam-zoom-pill .cz-level { color: #c3d0e0; font-variant-numeric: tabular-nums; }
+    @keyframes cz-fade { from { opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) { .cam-zoom-pill { animation: none; } }
+    /* Phones (portrait, or landscape by height): shorter, and "Reset" only, no level
+       (the full pill would run into RECONNECTING). The aria-label keeps the full text. */
+    @media (max-width: 600px), (max-height: 500px) {
+        .cam-zoom-pill { height: 48px; padding: 0 16px; font-size: 16px; left: 16px; }
+        .cam-zoom-pill .cz-level, .cam-zoom-pill .cz-word { display: none; }
+    }
+    /* The picture surface. Each page sets touch-action: none only where zoom is on
+       (the enlarged view, the pop-up), so grid tiles still scroll the page. */
+    .cam-zoom-surface { -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+    .cam-zoomed .cam-zoom-surface { cursor: grab; }
+    .cam-zoom-drag .cam-zoom-surface { cursor: grabbing; }

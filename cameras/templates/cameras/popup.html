@@ -64,6 +64,18 @@ repainting animations stall WebRTC video decode. See README "Display performance
     }
     .cam-hangup svg { width: 28px; height: 28px; fill: #ff6b7a; }
     .cam-hangup:active { background: rgba(60,20,28,.92); }
+{% include "cameras/_zoom_style.html" %}
+    /* Pinch-to-zoom (#137): the players scale and pan; the card clips them. */
+    .cam-card { overflow: hidden; }
+    .cam-touch-overlay { position: absolute; inset: 0; z-index: 1; touch-action: none; }
+    .cam-card.cam-zoomed > video-stream.cam-low,
+    .cam-card.cam-zoomed > video-stream.cam-main {
+        transform-origin: 0 0;
+        transform: translate(var(--cz-x, 0), var(--cz-y, 0)) scale(var(--cz-s, 1));
+    }
+    .cam-card.cam-zoom-ease > video-stream { transition: transform .2s ease-out; }
+    .cam-card .cam-zoom-pill { left: 16px; }
+    .cam-card.cam-zoomed .cam-zoom-pill { display: flex; }
 </style>
 </head>
 <body data-state="connecting" data-poster="{{ poster_mode }}">
@@ -72,6 +84,8 @@ repainting animations stall WebRTC video decode. See README "Display performance
 {% if low_stream %}<video-stream class="cam-low" data-stream-name="{{ low_stream }}" data-mode="{{ video_mode }}"></video-stream>{% endif %}
 <video-stream class="cam-main" data-stream-name="{{ stream }}" data-mode="{{ video_mode }}" data-fallback-mode="mse"></video-stream>
 {% if has_mic %}<video-stream class="cam-audio" data-stream-name="{{ stream }}"></video-stream>{% endif %}
+<div class="cam-touch-overlay cam-zoom-surface"></div>
+<button type="button" class="cam-zoom-pill" aria-label="Reset zoom, now 1 times"><span class="cz-level">1×</span><span>Reset<span class="cz-word"> zoom</span></span></button>
 {% if has_mic %}<button type="button" class="cam-spk" aria-label="Sound"><svg class="spk-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg><svg class="spk-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.6 3 2.7-2.7-1.4-1.4-2.7 2.7-2.7-2.7-1.4 1.4 2.7 2.7-2.7 2.7 1.4 1.4 2.7-2.7 2.7 2.7 1.4-1.4z"/></svg></button>{% endif %}
 {% if talk_stream %}<div class="cam-talk-ring"></div>
 <div class="cam-talk-pill"><span class="talk-bars"><span></span><span></span><span></span><span></span><span></span></span><span class="talk-label">Talking</span><span class="talk-timer">0:00</span></div>
@@ -144,6 +158,28 @@ repainting animations stall WebRTC video decode. See README "Display performance
         tellHub('hangup');
     });
     applyAudio();
+
+    // Pinch-to-zoom (#137): same gestures as the Cameras page's enlarged view,
+    // once the picture is live. Zoom doesn't hold the pop-up open.
+{% include "cameras/_zoom_script.html" %}
+    // From the first live frame on; a reconnect keeps the last frame, and the zoom.
+    let zoomLive = document.body.dataset.state === 'live';
+    new MutationObserver(() => { if (document.body.dataset.state === 'live') zoomLive = true; })
+        .observe(document.body, {attributes: true, attributeFilter: ['data-state']});
+    card._zoom = bdhZoom.attach({
+        surface: card.querySelector('.cam-touch-overlay'),
+        host: card,
+        pill: card.querySelector('.cam-zoom-pill'),
+        enabled: () => zoomLive,
+        media: () => {
+            for (const sel of ['video-stream.cam-main.has-frame', 'video-stream.cam-low', 'video-stream.cam-main']) {
+                const v = card.querySelector(sel)?.video;
+                if (v && v.videoWidth) return {w: v.videoWidth, h: v.videoHeight};
+            }
+            return {w: 16, h: 9};
+        },
+        position: () => ({x: 0.5, y: 0.5}),
+    });
 </script>
 <script type="module">
     const watchUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}{{ watch_path }}`;
