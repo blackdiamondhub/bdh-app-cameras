@@ -4872,7 +4872,7 @@ class CameraStreamSeleniumTests(WebsocketLiveServerTestCase):
         self._zoom_in(card, size)
         self._tap_preset(0)
         WebDriverWait(self.driver, 3).until(lambda d: self._zoom(card)['s'] == 1)
-        self.assertEqual(self.moves, [0])
+        WebDriverWait(self.driver, 5).until(lambda d: self.moves == [0], 'the preset never moved')
 
         self._zoom_in(card, size)
         self.driver.execute_script("arguments[0].classList.add('replaying')", card)
