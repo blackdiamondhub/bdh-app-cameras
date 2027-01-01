@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.8.0b26
+
+- Pinch to zoom on the enlarged camera view and the doorbell pop-up, up to 4x. Two fingers zoom
+  around the point between them and pan as they move; once zoomed, one finger drags the picture.
+  Only the picture moves (a CSS transform, no new stream), and it can't be dragged past its edges.
+  Letting go below 1.15x goes back to 1x. A "Reset zoom" pill (with the level on wide screens)
+  replaces the clock while zoomed. While zoomed a tap does nothing; at 1x it closes as before.
+  Closing, previous/next, a preset move, replay and the screensaver go back to 1x. Desktop: the
+  wheel or a trackpad pinch zooms, and the mouse drags.
+- Admins: with the time scrubber hidden, a pinch or drag now reaches the video (only a plain
+  tap is swallowed to bring the scrubber back).
 ## 2.8.0b25
 
 - PTZ preset buttons show the presets saved in Protect: their names on the tiles (chips with an

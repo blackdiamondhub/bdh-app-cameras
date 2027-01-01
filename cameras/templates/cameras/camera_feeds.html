@@ -453,6 +453,22 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     .cam-spk.on { background: rgba(91,164,230,.85); border-color: #9cc9f2; }
 {% include "cameras/_talk_style.html" %}
 {% include "cameras/_unlock_style.html" %}
+{% include "cameras/_zoom_style.html" %}
+    /* Pinch-to-zoom (#137): only the picture layers move; the card clips them and
+       every control stays put. The variables come from _zoom_script.html. */
+    .cam-card.cam-zoomed:fullscreen > video-stream,
+    .cam-card.cam-zoomed:fullscreen > .cam-poster {
+        transform-origin: 0 0;
+        transform: translate(var(--cz-x, 0), var(--cz-y, 0)) scale(var(--cz-s, 1));
+    }
+    .cam-card.cam-zoom-ease > video-stream,
+    .cam-card.cam-zoom-ease > .cam-poster { transition: transform .2s ease-out; }
+    .cam-card:fullscreen > .cam-touch-overlay { touch-action: none; }
+    /* The tile's press effect would shrink the whole view under a pinch. */
+    .cam-card:fullscreen:active { transform: none; }
+    .cam-card.cam-zoomed:fullscreen .cam-zoom-pill { display: flex; }
+    .cam-card.cam-zoomed .cam-fs-clock { display: none; }
+    .cam-card.cam-zoomed:fullscreen .cam-stats { top: 88px; }
     /* Door unlock: the hero and fullscreen only (never grid tiles), bottom
        left above the camera name, like the PTZ presets bottom right. */
     .cam-card.hero .cam-unlock-wrap { display: flex; left: 16px; bottom: 68px; }
@@ -751,6 +767,7 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         <div class="cam-label">{{ stream.display_name }}{% if stream.talk_stream %}<i class="fas fa-microphone cam-talk-badge" aria-hidden="true"></i>{% endif %}</div>
         <div class="cam-fs-bar">
             <div class="cam-fs-clock"></div>
+            <button type="button" class="cam-zoom-pill" aria-label="Reset zoom, now 1 times"><span class="cz-level">1×</span><span>Reset zoom</span></button>
             <button type="button" class="cam-fs-btn cam-fs-close" aria-label="Close"><i class="fas fa-xmark"></i></button>
             <button type="button" class="cam-fs-btn cam-fs-prev" aria-label="Previous camera"><i class="fas fa-chevron-left"></i></button>
             <button type="button" class="cam-fs-btn cam-fs-next" aria-label="Next camera"><i class="fas fa-chevron-right"></i></button>
@@ -1735,6 +1752,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     document.querySelectorAll('.cam-touch-overlay').forEach(overlay => {
         overlay.addEventListener('click', () => {
             const card = overlay.closest('.cam-card');
+            // Zoomed, or the end of a pinch or drag: not a tap to close.
+            if (document.fullscreenElement && card._zoom && !card._zoom.tapCloses()) return;
             if (!document.fullscreenElement) {
                 card.classList.add('fs-pending');
                 card.requestFullscreen().catch(() => card.classList.remove('fs-pending'));
@@ -1809,6 +1828,49 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     }
     setInterval(() => { if (document.fullscreenElement) tickClock(); }, 1000);
     document.addEventListener('fullscreenchange', tickClock);
+
+    // Pinch-to-zoom in the enlarged view (#137): the picture layers scale and
+    // pan under a CSS transform; the streams and chrome are untouched.
+{% include "cameras/_zoom_script.html" %}
+    function shownVideo(card) {
+        const hi = card.classList.contains('hi-live') && card.querySelector('video-stream.cam-hi');
+        return (hi || card.querySelector('video-stream:not(.cam-hi)'))?.video || null;
+    }
+    document.querySelectorAll('.cam-card').forEach(card => {
+        const overlay = card.querySelector('.cam-touch-overlay');
+        overlay.classList.add('cam-zoom-surface');
+        card._zoom = bdhZoom.attach({
+            surface: overlay,
+            host: card,
+            pill: card.querySelector('.cam-zoom-pill'),
+            // Live picture only: not while the first frame is coming, not in replay.
+            enabled: () => document.fullscreenElement === card && card.dataset.state !== 'connecting'
+                && !card.classList.contains('replaying') && !card.classList.contains('scrubbing'),
+            media: () => {
+                const v = shownVideo(card);
+                if (v && v.videoWidth) return {w: v.videoWidth, h: v.videoHeight};
+                const img = card.querySelector('.cam-poster');
+                return img && img.naturalWidth ? {w: img.naturalWidth, h: img.naturalHeight} : {w: 16, h: 9};
+            },
+            position: () => {
+                const el = shownVideo(card) || card.querySelector('.cam-poster');
+                return bdhZoom.parsePosition(el ? getComputedStyle(el).objectPosition : '');
+            },
+        });
+        // Replay and the scrubber's stills show at 1x.
+        new MutationObserver(() => {
+            if (card.classList.contains('replaying') || card.classList.contains('scrubbing')) card._zoom.reset();
+        }).observe(card, {attributes: true, attributeFilter: ['class']});
+    });
+    function resetZoom(card) { if (card && card._zoom) card._zoom.reset(); }
+    // Every open starts at 1x: closing, Esc/Back and previous/next all change the fullscreen element.
+    document.addEventListener('fullscreenchange', () => document.querySelectorAll('.cam-card').forEach(resetZoom));
+    if (window.bdh && bdh.on) {
+        bdh.on('screensaver', d => {
+            if (d && d.on === false) return;
+            document.querySelectorAll('.cam-card').forEach(resetZoom);
+        });
+    }
 
     // Camera sound (mic cameras) and talkback (speaker cameras).
     // Talkback needs the BDH Display kiosk's native mic bridge; plain
@@ -2085,6 +2147,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
             m.btn.classList.remove('pending', 'spinning');
         }
         function send(id, m) {
+            // The camera is about to move: the zoomed-in spot won't be there.
+            document.querySelectorAll('.cam-card').forEach(c => { if (c.dataset.cameraId === id) resetZoom(c); });
             const s = state[id];
             s.moving = m;
             fetch(GOTO_URL, {
@@ -2900,9 +2964,10 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
     }, 5000);
 
     // Fullscreen hides the scrubber after CHROME_IDLE_MS without a touch.
-    // While it's hidden, the first touch only brings it back (so a tap on the
-    // video doesn't also exit fullscreen), unless it lands on a button, which
-    // acts as usual.
+    // While it's hidden, a plain tap on the video only brings it back (so it
+    // doesn't also exit fullscreen); a button acts as usual. Pinch and pan
+    // must reach the picture (#137), so the touch itself is never stopped:
+    // only the click that ends a plain tap is swallowed.
     const CHROME_IDLE_MS = 5000;
     let chromeTID = 0;
     let swallowClick = false;
@@ -2923,14 +2988,14 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         card.classList.add('chrome-hidden');
     }
     document.addEventListener('pointerdown', e => {
-        swallowClick = false;
         const card = document.fullscreenElement;
-        if (!scrubbers.has(card)) return;
+        if (!scrubbers.has(card)) { swallowClick = false; return; }
         if (card.classList.contains('chrome-hidden') && !e.target.closest('button')) {
-            e.stopPropagation();
-            e.preventDefault();
-            swallowClick = true;
+            swallowClick = true;   // decided on click: a pinch or drag leaves it hidden
+            return;
         }
+        // A new touch starts over; a second finger keeps the first one's pending click.
+        if (e.isPrimary) swallowClick = false;
         showChrome();
     }, true);
     document.addEventListener('click', e => {
@@ -2938,6 +3003,8 @@ dropped ~85% of frames on the Sun Peaks tab (1.7.5). See README "Display perform
         swallowClick = false;
         e.stopPropagation();
         e.preventDefault();
+        const zoom = document.fullscreenElement && document.fullscreenElement._zoom;
+        if (!zoom || zoom.plainTap()) showChrome();
     }, true);
     document.addEventListener('pointermove', e => {
         if (e.pointerType === 'mouse' && scrubbers.has(document.fullscreenElement)) showChrome();

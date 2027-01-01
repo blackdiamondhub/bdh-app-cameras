@@ -1,0 +1,234 @@
+{% comment %}
+Pinch-to-zoom on live video (issue #137), shared by the cameras page's
+enlarged view and the pop-up. Include inside a plain <script>. Defines
+window.bdhZoom:
+
+  bdhZoom.attach({surface, host, pill, media(), position(), enabled()}) -> zoom
+      surface   the element the fingers land on (above the picture, under the buttons)
+      host      gets the cam-zoomed class and the --cz-s/--cz-x/--cz-y variables the
+                picture layers' CSS transform reads (see _zoom_style.html)
+      pill      the "Reset zoom" button (optional)
+      media()   {w, h} of the picture shown (videoWidth/Height), or null
+      position() {x, y}, the picture's object-position as fractions (0.5 = centred)
+      enabled() whether gestures may start now (live picture, not replay)
+  zoom.reset(animate)  back to 1x (animate: the pill's 200 ms ease)
+  zoom.tapCloses()     the touch that just ended was a plain tap at 1x
+  zoom.plainTap()      the touch that just ended was a plain tap (any zoom)
+  zoom.view()          {s, x, y}
+
+CSS transform only: no stream, player or resolution changes. No inertia or
+rubber-banding; the picture follows the fingers 1:1, updated once per frame.
+The pure functions below (contentRect, clamp, zoomAbout, label) hold the math.
+{% endcomment %}
+    window.bdhZoom = (function () {
+        const MAX = 4;             // hard stop
+        const SNAP = 1.15;         // letting go below this goes back to 1x
+        const PINCH_SLOP = 16;     // the gap between two fingers must change this much
+        const PAN_SLOP = 10;       // one finger must move this far (and never a tap after)
+        const WHEEL_STEP = 1.25;   // per mouse-wheel notch (100 px of deltaY)
+        const EASE_MS = 200;
+
+        // The picture's rectangle inside a frame of frame.w x frame.h with
+        // object-fit: contain, placed by object-position pos (fractions).
+        function contentRect(frame, media, pos) {
+            if (!media || !media.w || !media.h) return {x: 0, y: 0, w: frame.w, h: frame.h};
+            const k = Math.min(frame.w / media.w, frame.h / media.h);
+            const w = media.w * k, h = media.h * k;
+            return {x: (frame.w - w) * pos.x, y: (frame.h - h) * pos.y, w, h};
+        }
+
+        // One axis of translate t at scale s. Smaller than the frame: keep the
+        // picture where object-position puts it (centred, or the lifted 22%);
+        // otherwise its edges may not move inside the frame.
+        function clampAxis(t, s, frameLen, c0, cLen, p) {
+            const len = s * cLen;
+            if (len <= frameLen) return (frameLen - len) * p - s * c0;
+            return Math.min(-s * c0, Math.max(frameLen - s * (c0 + cLen), t));
+        }
+
+        // view {s, x, y}: screen = s * point + (x, y), transform-origin 0 0.
+        function clamp(view, frame, rect, pos) {
+            const s = Math.min(MAX, Math.max(1, view.s));
+            return {
+                s,
+                x: clampAxis(view.x, s, frame.w, rect.x, rect.w, pos.x),
+                y: clampAxis(view.y, s, frame.h, rect.y, rect.h, pos.y),
+            };
+        }
+
+        // Scale s with the point of the picture that was under `from` (in view
+        // `base`) now under `to`: zoom about the fingers' midpoint, and pan as
+        // the midpoint moves.
+        function zoomAbout(base, s, from, to) {
+            const qx = (from.x - base.x) / base.s, qy = (from.y - base.y) / base.s;
+            return {s, x: to.x - s * qx, y: to.y - s * qy};
+        }
+
+        // 2x, 2.5x, 4x: one decimal, whole levels without ".0".
+        function label(s) {
+            const r = Math.round(s * 10) / 10;
+            return Number.isInteger(r) ? String(r) : r.toFixed(1);
+        }
+
+        function parsePosition(value) {
+            const parts = String(value || '').split(/\s+/);
+            const frac = (v, dflt) => {
+                if (v === 'left' || v === 'top') return 0;
+                if (v === 'right' || v === 'bottom') return 1;
+                if (v === 'center') return 0.5;
+                const m = /^(-?[\d.]+)%$/.exec(v || '');
+                return m ? Number(m[1]) / 100 : dflt;
+            };
+            return {x: frac(parts[0], 0.5), y: frac(parts[1], 0.5)};
+        }
+
+        const reduced = () => !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+        const dist = p => Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+        const mid = p => ({x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2});
+
+        function attach(o) {
+            const host = o.host, surface = o.surface, pill = o.pill;
+            const enabled = () => !!(o.enabled ? o.enabled() : true);
+            let view = {s: 1, x: 0, y: 0};
+            const pts = new Map();   // pointerId -> {x, y, x0, y0} (client px)
+            let seq = null;          // this touch: {moved, multi, dead}
+            let g = null;            // the gesture under way: pan or pinch
+            let raf = 0, easeTID = 0, wheelTID = 0;
+
+            // The frame in client px (the host may be scaled by a press effect).
+            function frame() {
+                const r = host.getBoundingClientRect();
+                const w = host.clientWidth || r.width, h = host.clientHeight || r.height;
+                return {left: r.left, top: r.top, k: r.width && w ? r.width / w : 1, w, h};
+            }
+            const local = (f, p) => ({x: (p.x - f.left) / f.k, y: (p.y - f.top) / f.k});
+
+            function set(v) {
+                const f = frame();
+                const pos = o.position ? o.position() : {x: 0.5, y: 0.5};
+                view = clamp(v, f, contentRect(f, o.media ? o.media() : null, pos), pos);
+                if (!raf) raf = requestAnimationFrame(render);
+            }
+            function render() {
+                raf = 0;
+                host.style.setProperty('--cz-s', String(view.s));
+                host.style.setProperty('--cz-x', view.x + 'px');
+                host.style.setProperty('--cz-y', view.y + 'px');
+                host.classList.toggle('cam-zoomed', view.s > 1);
+                if (!pill) return;
+                const level = label(view.s);
+                const el = pill.querySelector('.cz-level');
+                if (el && el.textContent !== level + '×') el.textContent = level + '×';
+                pill.setAttribute('aria-label', `Reset zoom, now ${level} times`);
+            }
+            function reset(animate) {
+                clearTimeout(easeTID);
+                host.classList.remove('cam-zoom-ease');
+                if (animate && view.s > 1 && !reduced()) {
+                    host.classList.add('cam-zoom-ease');
+                    easeTID = setTimeout(() => host.classList.remove('cam-zoom-ease'), EASE_MS + 40);
+                }
+                g = null;
+                view = {s: 1, x: 0, y: 0};
+                cancelAnimationFrame(raf);
+                render();
+            }
+
+            // Fingers changed: start over from the current view and positions.
+            function rebase() {
+                g = null;
+                if (!seq || seq.dead || !enabled()) return;
+                const p = [...pts.values()];
+                if (p.length === 1) g = {kind: 'pan', base: {...view}, a: {x: p[0].x, y: p[0].y}, live: seq.moved};
+                else if (p.length === 2) g = {kind: 'pinch', base: {...view}, m: mid(p), d: dist(p), live: false};
+            }
+
+            surface.addEventListener('pointerdown', e => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                if (!pts.size) seq = {moved: false, multi: false, dead: false};
+                pts.set(e.pointerId, {x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY});
+                if (pts.size > 1) seq.multi = true;
+                // A third finger is the stats toggle: stop, keep the zoom.
+                if (pts.size > 2) seq.dead = true;
+                if (enabled() && e.pointerType === 'mouse') {
+                    try { surface.setPointerCapture(e.pointerId); } catch (err) { /* gone */ }
+                }
+                rebase();
+            });
+            surface.addEventListener('pointermove', e => {
+                const p = pts.get(e.pointerId);
+                if (!p) return;
+                p.x = e.clientX;
+                p.y = e.clientY;
+                if (!seq.moved && Math.hypot(p.x - p.x0, p.y - p.y0) > PAN_SLOP) seq.moved = true;
+                if (!g) return;
+                const f = frame();
+                if (g.kind === 'pan') {
+                    if (!g.live) {
+                        if (!seq.moved) return;
+                        g.live = true;
+                    }
+                    if (g.base.s <= 1) return;  // at 1x a drag does nothing
+                    host.classList.add('cam-zoom-drag');
+                    set({s: g.base.s, x: g.base.x + (p.x - g.a.x) / f.k, y: g.base.y + (p.y - g.a.y) / f.k});
+                    return;
+                }
+                const two = [...pts.values()];
+                const d = dist(two);
+                if (!g.live) {
+                    if (Math.abs(d - g.d) < PINCH_SLOP) return;  // two fingers resting
+                    g.live = true;
+                }
+                const s = Math.min(MAX, Math.max(1, g.base.s * d / g.d));
+                set(zoomAbout(g.base, s, local(f, g.m), local(f, mid(two))));
+            });
+            function up(e) {
+                if (!pts.delete(e.pointerId)) return;
+                host.classList.remove('cam-zoom-drag');
+                // Letting go below 1.15x goes back to 1x (and tap-to-close returns).
+                if (view.s > 1 && view.s < SNAP) reset();
+                if (pts.size) rebase();
+                else g = null;
+            }
+            surface.addEventListener('pointerup', up);
+            surface.addEventListener('pointercancel', e => {
+                // The browser took the touch (a scroll): never a tap.
+                if (seq && pts.has(e.pointerId)) seq.moved = true;
+                up(e);
+            });
+            surface.addEventListener('lostpointercapture', e => { if (e.pointerType === 'mouse') up(e); });
+
+            // Desktop: the wheel zooms about the pointer, ~1.25x a notch; a
+            // trackpad pinch (ctrl+wheel) zooms smoothly.
+            surface.addEventListener('wheel', e => {
+                if (!enabled()) return;
+                e.preventDefault();
+                const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 800 : 1);
+                const rate = e.ctrlKey ? 0.01 : Math.log(WHEEL_STEP) / 100;
+                const f = frame();
+                const at = local(f, {x: e.clientX, y: e.clientY});
+                const s = Math.min(MAX, Math.max(1, view.s * Math.exp(-dy * rate)));
+                set(zoomAbout(view, s, at, at));
+                clearTimeout(wheelTID);
+                wheelTID = setTimeout(() => { if (view.s > 1 && view.s < SNAP) reset(); }, 300);
+            }, {passive: false});
+
+            if (pill) {
+                pill.addEventListener('click', e => {
+                    e.stopPropagation();
+                    reset(true);
+                });
+            }
+            addEventListener('resize', () => { if (view.s > 1) set(view); });
+
+            const plainTap = () => !seq || (!seq.moved && !seq.multi);
+            return {
+                reset,
+                plainTap,
+                tapCloses: () => view.s <= 1 && plainTap(),
+                view: () => ({...view}),
+            };
+        }
+
+        return {attach, contentRect, clamp, zoomAbout, label, parsePosition, MAX, SNAP, PINCH_SLOP, PAN_SLOP};
+    })();
